@@ -1,4 +1,5 @@
 import {isFirefox} from './platform';
+import {getDuration} from './time';
 
 declare const __TEST__: boolean;
 
@@ -8,21 +9,33 @@ declare global {
     }
 }
 
-async function getOKResponse(url: string, mimeType?: string, origin?: string): Promise<Response> {
+async function getOKResponse(url: string, mimeType: string | undefined, origin: string | undefined, forceCache: boolean | undefined): Promise<Response> {
+    const cache: RequestCache = forceCache === false ? 'no-store' : 'force-cache';
     const sameOrigin = origin && url.startsWith(`${origin}/`);
     const credentials = sameOrigin ? undefined : 'omit';
-    const redirect = mimeType === 'text/css' ? undefined : 'error';
+    const redirect = mimeType === 'text/css' ? (sameOrigin ? 'manual' : undefined) : 'error';
     // const targetAddressSpace = __TEST__ || sameOrigin ? undefined : 'public';
-    const response = await fetch(
+    let response = await fetch(
         url,
         {
-            cache: 'force-cache',
+            cache,
             credentials,
             referrer: origin,
             redirect,
             // targetAddressSpace,
         },
     );
+
+    if (response.type === 'opaqueredirect') {
+        response = await fetch(
+            url,
+            {
+                cache,
+                credentials: 'omit',
+                referrer: origin,
+            },
+        );
+    }
 
     // Firefox bug, content type is "application/x-unknown-content-type"
     if (isFirefox && mimeType === 'text/css' && url.startsWith('moz-extension://') && url.endsWith('.css')) {
@@ -45,13 +58,13 @@ async function getOKResponse(url: string, mimeType?: string, origin?: string): P
     return response;
 }
 
-export async function loadAsDataURL(url: string, mimeType?: string, origin?: string): Promise<string> {
-    const response = await getOKResponse(url, mimeType, origin);
+export async function loadAsDataURL(url: string, mimeType?: string, origin?: string, forceCache?: boolean): Promise<string> {
+    const response = await getOKResponse(url, mimeType, origin, forceCache);
     return await readResponseAsDataURL(response);
 }
 
-export async function loadAsBlob(url: string, mimeType?: string, origin?: string): Promise<Blob> {
-    const response = await getOKResponse(url, mimeType, origin);
+export async function loadAsBlob(url: string, mimeType?: string, origin?: string, forceCache?: boolean): Promise<Blob> {
+    const response = await getOKResponse(url, mimeType, origin, forceCache);
     return await response.blob();
 }
 
@@ -66,9 +79,34 @@ export async function readResponseAsDataURL(response: Response): Promise<string>
     return dataURL;
 }
 
-export async function loadAsText(url: string, mimeType?: string, origin?: string): Promise<string> {
-    const response = await getOKResponse(url, mimeType, origin);
+export async function loadAsText(url: string, mimeType?: string, origin?: string, forceCache?: boolean): Promise<string> {
+    const response = await getOKResponse(url, mimeType, origin, forceCache);
     return await response.text();
+}
+
+const FAILURE_THRESHOLD = 16;
+const FAILURE_TTL = getDuration({minutes: 10});
+const failureCounters = new Map<string, number>();
+const failureExpires = new Map<string, number>();
+
+export function hasTooManyFailures(origin: string): boolean {
+    const failures = failureCounters.get(origin);
+    if (failures == null) {
+        return false;
+    }
+    if (Date.now() > (failureExpires.get(origin) ?? 0)) {
+        failureCounters.delete(origin);
+        failureExpires.delete(origin);
+        return false;
+    }
+    return failures >= FAILURE_THRESHOLD;
+}
+
+export function countRequestFailure(origin: string): void {
+    const now = Date.now();
+    const expires = failureExpires.get(origin) ?? 0;
+    failureCounters.set(origin, now > expires ? 1 : (failureCounters.get(origin) ?? 0) + 1);
+    failureExpires.set(origin, now + FAILURE_TTL);
 }
 
 const MAX_CORS_HOSTS = 16;
