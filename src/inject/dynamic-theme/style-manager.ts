@@ -17,6 +17,7 @@ import {createSheetWatcher} from './watch/sheet-changes';
 
 import {prepareExtendedOverrideSheet, removeExtendedOverrideSheet} from '@plus/dynamic/inject';
 
+declare const __FIREFOX_MV2__: boolean;
 declare const __PLUS__: boolean;
 
 declare global {
@@ -87,7 +88,7 @@ export function shouldManageStyle(element: Node | null): boolean {
                 element instanceof HTMLLinkElement &&
                 Boolean(element.rel) &&
                 element.rel.toLowerCase().includes('stylesheet') &&
-                Boolean(element.href) &&
+                Boolean(element.getAttribute('href')?.trim()) &&
                 !element.disabled &&
                 (isFirefox ? !element.href.startsWith('moz-extension://') : true) &&
                 !shouldIgnoreCSSURL(element.href)
@@ -603,11 +604,12 @@ async function loadText(url: string) {
     const parsedURL = new URL(url);
     let text: string;
     if (parsedURL.origin === location.origin) {
-        text = await loadAsText(url, 'text/css', location.origin);
+        const forceCache = !chrome?.extension?.inIncognitoContext;
+        text = await loadAsText(url, 'text/css', location.origin, forceCache);
     } else {
         text = await bgFetch({url, responseType: 'text', mimeType: 'text/css', origin: location.origin});
     }
-    if (parsedURL.origin === location.origin) {
+    if (!__FIREFOX_MV2__ && parsedURL.origin === location.origin) {
         writeCSSFetchCache(url, text);
     }
     return text;
