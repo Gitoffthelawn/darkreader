@@ -212,6 +212,7 @@ export interface FetchRequestParameters {
     mimeType?: string;
     origin?: string;
     forceCache?: boolean;
+    originLoadable?: boolean;
 }
 
 export function createFileLoader(): FileLoader {
@@ -230,17 +231,19 @@ export function createFileLoader(): FileLoader {
         'text': createLimiter(),
     };
 
-    async function get({url, responseType, mimeType, origin, forceCache}: FetchRequestParameters): Promise<FileLoaderResponse> {
+    async function get(options: FetchRequestParameters): Promise<FileLoaderResponse> {
+        const {url, responseType, mimeType, origin, forceCache, originLoadable} = options;
         const cache = caches[responseType];
         const load = loaders[responseType];
         const limiter = limiters[responseType];
-        const key = `${origin ?? ''} ${url}`;
+        const cached = forceCache !== false;
+        const key = `${cached ? 'c' : 'n'} ${origin ?? ''} ${url}`;
         if (cache.has(key)) {
             const data = cache.get(key)!;
             return {data};
         }
 
-        if (origin && hasTooManyFailures(origin)) {
+        if (origin && hasTooManyFailures(origin, cached)) {
             return {error: new Error(`Too many failed requests for ${origin}`)};
         }
 
@@ -249,14 +252,14 @@ export function createFileLoader(): FileLoader {
         }
 
         try {
-            const data = await load(url, mimeType, origin, forceCache);
+            const data = await load(url, mimeType, origin, forceCache, originLoadable);
             cache.set(key, data);
             limiter.loaded(key, data);
             return {data};
         } catch (error: any) {
             limiter.failed(key, error);
             if (origin) {
-                countRequestFailure(origin);
+                countRequestFailure(origin, cached);
             }
             return {error};
         }
