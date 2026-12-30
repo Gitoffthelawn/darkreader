@@ -9,12 +9,12 @@ declare global {
     }
 }
 
-async function getOKResponse(url: string, mimeType: string | undefined, origin: string | undefined, forceCache: boolean | undefined): Promise<Response> {
+async function getOKResponse(url: string, mimeType: string | undefined, origin: string | undefined, forceCache: boolean | undefined, originLoadable: boolean | undefined): Promise<Response> {
     const sameOrigin = origin && url.startsWith(`${origin}/`);
     const cache: RequestCache = forceCache === false || !sameOrigin ? 'no-store' : 'force-cache';
     const credentials = sameOrigin ? undefined : 'omit';
     const redirect = mimeType === 'text/css' ? 'manual' : 'error';
-    // const targetAddressSpace = __TEST__ || sameOrigin ? undefined : 'public';
+    const targetAddressSpace = (!__TEST__ && originLoadable === false) ? 'public' : undefined;
     let response = await fetch(
         url,
         {
@@ -22,7 +22,7 @@ async function getOKResponse(url: string, mimeType: string | undefined, origin: 
             credentials,
             referrer: origin,
             redirect,
-            // targetAddressSpace,
+            targetAddressSpace,
         },
     );
 
@@ -59,13 +59,13 @@ async function getOKResponse(url: string, mimeType: string | undefined, origin: 
     return response;
 }
 
-export async function loadAsDataURL(url: string, mimeType?: string, origin?: string, forceCache?: boolean): Promise<string> {
-    const response = await getOKResponse(url, mimeType, origin, forceCache);
+export async function loadAsDataURL(url: string, mimeType?: string, origin?: string, forceCache?: boolean, originLoadable?: boolean): Promise<string> {
+    const response = await getOKResponse(url, mimeType, origin, forceCache, originLoadable);
     return await readResponseAsDataURL(response);
 }
 
-export async function loadAsBlob(url: string, mimeType?: string, origin?: string, forceCache?: boolean): Promise<Blob> {
-    const response = await getOKResponse(url, mimeType, origin, forceCache);
+export async function loadAsBlob(url: string, mimeType?: string, origin?: string, forceCache?: boolean, originLoadable?: boolean): Promise<Blob> {
+    const response = await getOKResponse(url, mimeType, origin, forceCache, originLoadable);
     return await response.blob();
 }
 
@@ -80,8 +80,8 @@ export async function readResponseAsDataURL(response: Response): Promise<string>
     return dataURL;
 }
 
-export async function loadAsText(url: string, mimeType?: string, origin?: string, forceCache?: boolean): Promise<string> {
-    const response = await getOKResponse(url, mimeType, origin, forceCache);
+export async function loadAsText(url: string, mimeType?: string, origin?: string, forceCache?: boolean, originLoadable?: boolean): Promise<string> {
+    const response = await getOKResponse(url, mimeType, origin, forceCache, originLoadable);
     return await response.text();
 }
 
@@ -90,24 +90,30 @@ const FAILURE_TTL = getDuration({minutes: 10});
 const failureCounters = new Map<string, number>();
 const failureExpires = new Map<string, number>();
 
-export function hasTooManyFailures(origin: string): boolean {
-    const failures = failureCounters.get(origin);
+function getFailureKey(origin: string, forceCache: boolean) {
+    return `${forceCache ? 'c' : 'n'} ${origin}`;
+}
+
+export function hasTooManyFailures(origin: string, forceCache: boolean): boolean {
+    const key = getFailureKey(origin, forceCache);
+    const failures = failureCounters.get(key);
     if (failures == null) {
         return false;
     }
-    if (Date.now() > (failureExpires.get(origin) ?? 0)) {
-        failureCounters.delete(origin);
-        failureExpires.delete(origin);
+    if (Date.now() > (failureExpires.get(key) ?? 0)) {
+        failureCounters.delete(key);
+        failureExpires.delete(key);
         return false;
     }
     return failures >= FAILURE_THRESHOLD;
 }
 
-export function countRequestFailure(origin: string): void {
+export function countRequestFailure(origin: string, forceCache: boolean): void {
+    const key = getFailureKey(origin, forceCache);
     const now = Date.now();
-    const expires = failureExpires.get(origin) ?? 0;
-    failureCounters.set(origin, now > expires ? 1 : (failureCounters.get(origin) ?? 0) + 1);
-    failureExpires.set(origin, now + FAILURE_TTL);
+    const expires = failureExpires.get(key) ?? 0;
+    failureCounters.set(key, now > expires ? 1 : (failureCounters.get(key) ?? 0) + 1);
+    failureExpires.set(key, now + FAILURE_TTL);
 }
 
 const MAX_CORS_HOSTS = 16;
