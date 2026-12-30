@@ -11,6 +11,7 @@ interface FetchRequest {
     responseType: 'data-url' | 'text';
     mimeType?: string;
     origin: string;
+    originLoadable?: boolean;
 }
 
 const resolvers = new Map<string, (data: string) => void>();
@@ -37,24 +38,54 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
         return (window as any).DarkReader.Plugins.fetch(request);
     }
     const parsedURL = new URL(request.url);
-    if (
-        parsedURL.origin !== request.origin &&
-        (shouldIgnoreCors(parsedURL) || !isLoadable(parsedURL))
-    ) {
+    if (shouldIgnoreCors(parsedURL)) {
         throw new Error('Cross-origin limit reached');
     }
+    const originLoadable = isLoadable(parsedURL);
     if (__FIREFOX_MV2__) {
-        if (hasTooManyFailures(request.origin)) {
+        const forceCache = !chrome?.extension?.inIncognitoContext;
+        if (hasTooManyFailures(request.origin, forceCache)) {
             throw new Error(`Too many failed requests for ${request.origin}`);
         }
-        const forceCache = !chrome?.extension?.inIncognitoContext;
+        if (!originLoadable) {
+            let checkWasSuccessful = false;
+            const setListeners = (element: HTMLImageElement | HTMLLinkElement, resolve: (value: boolean) => void) => {
+                const done = (loaded: boolean) => {
+                    clearTimeout(timeout);
+                    resolve(loaded);
+                };
+                const timeout = setTimeout(() => done(false), 10000);
+                element.onload = () => done(true);
+                element.onerror = () => done(false);
+            };
+            if (request.responseType === 'data-url') {
+                checkWasSuccessful = await new Promise<boolean>((resolve) => {
+                    const image = new Image();
+                    setListeners(image, resolve);
+                    image.src = request.url;
+                });
+            } else {
+                checkWasSuccessful = await new Promise<boolean>((resolve) => {
+                    const link = document.createElement('link');
+                    link.rel = 'preload';
+                    link.as = 'style';
+                    setListeners(link, resolve);
+                    link.href = request.url;
+                    (document.head || document.documentElement).appendChild(link);
+                });
+            }
+            if (!checkWasSuccessful) {
+                throw new Error('Cross-origin limit reached');
+            }
+            markAsLoadable(request.url);
+        }
         try {
             if (request.responseType === 'data-url') {
-                return await loadAsDataURL(request.url, request.mimeType, request.origin, forceCache);
+                return await loadAsDataURL(request.url, request.mimeType, request.origin, forceCache, originLoadable);
             }
-            return await loadAsText(request.url, request.mimeType, request.origin, forceCache);
+            return await loadAsText(request.url, request.mimeType, request.origin, forceCache, originLoadable);
         } catch (err) {
-            countRequestFailure(request.origin);
+            countRequestFailure(request.origin, forceCache);
             throw err;
         }
     }
@@ -62,7 +93,8 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
         const id = generateUID();
         resolvers.set(id, resolve);
         rejectors.set(id, reject);
-        chrome.runtime.sendMessage<MessageCStoBG>({type: MessageTypeCStoBG.FETCH, data: request, id});
+        const data = {...request, originLoadable};
+        chrome.runtime.sendMessage<MessageCStoBG>({type: MessageTypeCStoBG.FETCH, data, id});
     });
 }
 
