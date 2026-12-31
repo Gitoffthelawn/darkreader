@@ -1,10 +1,15 @@
 import type {MessageBGtoCS, MessageCStoBG} from '../../definitions';
 import {MessageTypeBGtoCS, MessageTypeCStoBG} from '../../utils/message';
-import {countRequestFailure, hasTooManyFailures, loadAsDataURL, loadAsText, shouldIgnoreCors} from '../../utils/network';
+import {countRequestFailure, hasTooManyFailures, loadAsDataURL, loadAsText, readResponseAsDataURL, REDIRECT_ERROR, shouldIgnoreCors} from '../../utils/network';
 import {generateUID} from '../../utils/uid';
 
+declare const __CHROMIUM_MV2__: boolean;
+declare const __CHROMIUM_MV3__: boolean;
 declare const __FIREFOX_MV2__: boolean;
+declare const __THUNDERBIRD__: boolean;
 declare const __TEST__: boolean;
+
+declare const content: {fetch: typeof fetch};
 
 interface FetchRequest {
     url: string;
@@ -26,10 +31,160 @@ export function isLoadable(url: URL): boolean {
     return loadableOrigins.has(url.origin);
 }
 
-export function markAsLoadable(url: string): void {
+function markAsLoadable(url: string): void {
     try {
         loadableOrigins.add(new URL(url, location.href).origin);
     } catch (err) {
+    }
+}
+
+const REACH_TIMEOUT = 10000;
+const reachResults = new Map<string, Promise<boolean>>();
+
+async function tryReach(url: string): Promise<boolean> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REACH_TIMEOUT);
+    try {
+        await fetch(url, {
+            mode: 'no-cors',
+            credentials: 'omit',
+            cache: 'no-store',
+            signal: controller.signal,
+        });
+        return true;
+    } catch (err) {
+        return false;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+function isReachable(url: URL): Promise<boolean> {
+    let result = reachResults.get(url.origin);
+    if (!result) {
+        result = tryReach(url.href);
+        reachResults.set(url.origin, result);
+    }
+    return result;
+}
+
+function waitForElementLoad(element: SVGImageElement | HTMLLinkElement, startLoading: () => void): Promise<boolean> {
+    return new Promise((resolve) => {
+        const done = (loaded: boolean) => {
+            clearTimeout(timeout);
+            element.onload = null;
+            element.onerror = null;
+            resolve(loaded);
+        };
+        const timeout = setTimeout(() => done(false), REACH_TIMEOUT);
+        element.onload = (e) => e.isTrusted && done(true);
+        element.onerror = (e) => (e as Event).isTrusted && done(false);
+        startLoading();
+    });
+}
+
+const blockedImages = new Set<string>();
+
+document.addEventListener('securitypolicyviolation', (e) => {
+    if (e.isTrusted && e.disposition === 'enforce' && e.effectiveDirective === 'img-src') {
+        blockedImages.add(e.blockedURI);
+    }
+}, true);
+
+export function isImageBlocked(url: string): boolean {
+    return blockedImages.has(url.split('#')[0]);
+}
+
+let canUseProxy = false;
+document.addEventListener('__darkreader__inlineScriptsAllowed', () => canUseProxy = true, {once: true});
+
+function canPageLoadImage(url: string): Promise<boolean> {
+    return new Promise((resolve) => {
+        const done = (loaded: boolean) => {
+            clearTimeout(timeout);
+            document.removeEventListener('__darkreader__imageCheckResponse', onResponse);
+            resolve(loaded);
+        };
+        const onResponse = ((e: CustomEvent) => {
+            if (e.detail?.url === url) {
+                done(e.detail.loaded === true);
+            }
+        }) as EventListener;
+        const timeout = setTimeout(() => done(false), REACH_TIMEOUT);
+        document.addEventListener('__darkreader__imageCheckResponse', onResponse);
+        document.dispatchEvent(new CustomEvent('__darkreader__imageCheckRequest', {detail: {url}}));
+    });
+}
+
+async function canLoadImage(url: string): Promise<boolean> {
+    if (__FIREFOX_MV2__ || __THUNDERBIRD__) {
+        const image = document.createElementNS('http://www.w3.org/2000/svg', 'image');
+        return await waitForElementLoad(image, () => {
+            image.setAttribute('href', url);
+        });
+    }
+    if (__CHROMIUM_MV3__ || (__CHROMIUM_MV2__ && canUseProxy)) {
+        return await canPageLoadImage(url);
+    }
+    return true;
+}
+
+async function canLoadCSS(url: string): Promise<boolean> {
+    const link = document.createElement('link');
+    link.classList.add('darkreader');
+    link.rel = 'stylesheet';
+    link.media = 'not all';
+    link.href = url;
+    let wasModified = false;
+    const observer = new MutationObserver(() => {
+        wasModified = true;
+    });
+    observer.observe(link, {attributes: true});
+    const loaded = await waitForElementLoad(link, () => {
+        (document.head || document.documentElement).appendChild(link);
+    });
+    if (observer.takeRecords().length > 0) {
+        wasModified = true;
+    }
+    observer.disconnect();
+    link.remove();
+    return loaded && !wasModified;
+}
+
+function sendFetchMessage(request: FetchRequest, originLoadable: boolean): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+        const id = generateUID();
+        resolvers.set(id, resolve);
+        rejectors.set(id, reject);
+        const data = {...request, originLoadable};
+        chrome.runtime.sendMessage<MessageCStoBG>({type: MessageTypeCStoBG.FETCH, data, id});
+    });
+}
+
+async function fetchContent(request: FetchRequest): Promise<string> {
+    const {url, responseType, mimeType} = request;
+    const page = __FIREFOX_MV2__ ? content : window;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REACH_TIMEOUT);
+    try {
+        const response = await page.fetch(url, {
+            mode: 'cors',
+            credentials: 'omit',
+            cache: 'no-store',
+            signal: controller.signal,
+        });
+        const contentType = response.headers.get('Content-Type');
+        if (mimeType && !(contentType === mimeType || contentType?.startsWith(`${mimeType};`))) {
+            throw new Error(`Mime type mismatch when loading ${url}`);
+        }
+        if (!response.ok) {
+            throw new Error(`Unable to load ${url} ${response.status} ${response.statusText}`);
+        }
+        return responseType === 'data-url' ?
+            await readResponseAsDataURL(response) :
+            await response.text();
+    } finally {
+        clearTimeout(timeout);
     }
 }
 
@@ -41,6 +196,10 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
     if (shouldIgnoreCors(parsedURL)) {
         throw new Error('Cross-origin limit reached');
     }
+    if (request.responseType === 'data-url' && !(await canLoadImage(request.url))) {
+        await new Promise((resolve) => setTimeout(resolve));
+        throw new Error(`Image loading blocked ${request.url}`);
+    }
     const originLoadable = isLoadable(parsedURL);
     if (__FIREFOX_MV2__) {
         const forceCache = !chrome?.extension?.inIncognitoContext;
@@ -48,34 +207,21 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
             throw new Error(`Too many failed requests for ${request.origin}`);
         }
         if (!originLoadable) {
-            let checkWasSuccessful = false;
-            const setListeners = (element: HTMLImageElement | HTMLLinkElement, resolve: (value: boolean) => void) => {
-                const done = (loaded: boolean) => {
-                    clearTimeout(timeout);
-                    resolve(loaded);
-                };
-                const timeout = setTimeout(() => done(false), 10000);
-                element.onload = () => done(true);
-                element.onerror = () => done(false);
+            const hasServiceWorker = () => {
+                try {
+                    return Boolean(navigator.serviceWorker?.controller);
+                } catch (err) {
+                    return true;
+                }
             };
-            if (request.responseType === 'data-url') {
-                checkWasSuccessful = await new Promise<boolean>((resolve) => {
-                    const image = new Image();
-                    setListeners(image, resolve);
-                    image.src = request.url;
-                });
-            } else {
-                checkWasSuccessful = await new Promise<boolean>((resolve) => {
-                    const link = document.createElement('link');
-                    link.rel = 'preload';
-                    link.as = 'style';
-                    setListeners(link, resolve);
-                    link.href = request.url;
-                    (document.head || document.documentElement).appendChild(link);
-                });
+            if (hasServiceWorker()) {
+                return await fetchContent(request);
             }
-            if (!checkWasSuccessful) {
+            if (request.responseType === 'text' && !(await canLoadCSS(request.url))) {
                 throw new Error('Cross-origin limit reached');
+            }
+            if (hasServiceWorker()) {
+                return await fetchContent(request);
             }
             markAsLoadable(request.url);
         }
@@ -89,13 +235,38 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
             throw err;
         }
     }
-    return new Promise<string>((resolve, reject) => {
-        const id = generateUID();
-        resolvers.set(id, resolve);
-        rejectors.set(id, reject);
-        const data = {...request, originLoadable};
-        chrome.runtime.sendMessage<MessageCStoBG>({type: MessageTypeCStoBG.FETCH, data, id});
-    });
+    if (__THUNDERBIRD__ && request.responseType === 'text' && !(await canLoadCSS(request.url))) {
+        throw new Error('Cross-origin limit reached');
+    }
+    if (!__CHROMIUM_MV2__ && !__CHROMIUM_MV3__) {
+        return await sendFetchMessage(request, originLoadable);
+    }
+    const handleRedirect = async (err: any) => {
+        if (err?.message === REDIRECT_ERROR) {
+            return await fetchContent(request);
+        }
+        throw err;
+    };
+    if (originLoadable) {
+        return await sendFetchMessage(request, true).catch(handleRedirect);
+    }
+    const forceCache = !chrome?.extension?.inIncognitoContext;
+    if (hasTooManyFailures(request.origin, forceCache)) {
+        throw new Error(`Too many failed requests for ${request.origin}`);
+    }
+    try {
+        return await sendFetchMessage(request, false);
+    } catch (err: any) {
+        if (err?.message === REDIRECT_ERROR) {
+            return await handleRedirect(err);
+        }
+        if (!(await isReachable(parsedURL))) {
+            countRequestFailure(request.origin, forceCache);
+            throw err;
+        }
+    }
+    markAsLoadable(request.url);
+    return await sendFetchMessage(request, true).catch(handleRedirect);
 }
 
 chrome.runtime.onMessage.addListener(({type, data, error, id}: MessageBGtoCS) => {
