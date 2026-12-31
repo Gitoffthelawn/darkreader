@@ -1,7 +1,10 @@
 import {isFirefox} from './platform';
 import {getDuration} from './time';
 
+declare const __FIREFOX_MV2__: boolean;
 declare const __TEST__: boolean;
+
+declare const content: {fetch: typeof fetch};
 
 declare global {
     interface RequestInit {
@@ -9,30 +12,36 @@ declare global {
     }
 }
 
-async function getOKResponse(url: string, mimeType: string | undefined, origin: string | undefined, forceCache: boolean | undefined, originLoadable: boolean | undefined): Promise<Response> {
+export const REDIRECT_ERROR = 'Redirect was not followed';
+
+async function getOKResponse(url: string, mimeType: string | undefined, origin: string | undefined, forceCache: boolean | undefined, originLoadable: boolean | undefined, rejectRedirect?: boolean): Promise<Response> {
     const sameOrigin = origin && url.startsWith(`${origin}/`);
     const cache: RequestCache = forceCache === false || !sameOrigin ? 'no-store' : 'force-cache';
     const credentials = sameOrigin ? undefined : 'omit';
     const redirect = mimeType === 'text/css' ? 'manual' : 'error';
+    const referrer = origin === 'null' ? undefined : origin;
     const targetAddressSpace = (!__TEST__ && originLoadable === false) ? 'public' : undefined;
     let response = await fetch(
         url,
         {
             cache,
             credentials,
-            referrer: origin,
+            referrer,
             redirect,
             targetAddressSpace,
         },
     );
 
     if (response.type === 'opaqueredirect') {
-        response = await fetch(
+        if (rejectRedirect) {
+            throw new Error(REDIRECT_ERROR);
+        }
+        response = __FIREFOX_MV2__ ? await contentFetchRedirect(url, cache) : await fetch(
             url,
             {
                 cache,
                 credentials: 'omit',
-                referrer: origin,
+                referrer,
                 targetAddressSpace: 'public',
             },
         );
@@ -48,7 +57,7 @@ async function getOKResponse(url: string, mimeType: string | undefined, origin: 
         throw new Error(`Mime type mismatch when loading ${url}`);
     }
 
-    if (response.redirected && response.url && shouldIgnoreCors(new URL(response.url))) {
+    if (response.redirected && response.url && isRestrictedURL(new URL(response.url))) {
         throw new Error('Cross-origin limit reached');
     }
 
@@ -80,8 +89,8 @@ export async function readResponseAsDataURL(response: Response): Promise<string>
     return dataURL;
 }
 
-export async function loadAsText(url: string, mimeType?: string, origin?: string, forceCache?: boolean, originLoadable?: boolean): Promise<string> {
-    const response = await getOKResponse(url, mimeType, origin, forceCache, originLoadable);
+export async function loadAsText(url: string, mimeType?: string, origin?: string, forceCache?: boolean, originLoadable?: boolean, rejectRedirect?: boolean): Promise<string> {
+    const response = await getOKResponse(url, mimeType, origin, forceCache, originLoadable, rejectRedirect);
     return await response.text();
 }
 
@@ -114,6 +123,23 @@ export function countRequestFailure(origin: string, forceCache: boolean): void {
     const expires = failureExpires.get(key) ?? 0;
     failureCounters.set(key, now > expires ? 1 : (failureCounters.get(key) ?? 0) + 1);
     failureExpires.set(key, now + FAILURE_TTL);
+}
+
+const REDIRECT_TIMEOUT = 10000;
+
+async function contentFetchRedirect(url: string, cache: RequestCache): Promise<Response> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REDIRECT_TIMEOUT);
+    try {
+        return await content.fetch(url, {
+            mode: 'cors',
+            credentials: 'omit',
+            cache,
+            signal: controller.signal,
+        });
+    } finally {
+        clearTimeout(timeout);
+    }
 }
 
 const MAX_CORS_HOSTS = 16;
@@ -164,30 +190,37 @@ function isIPHost(hostname: string): boolean {
     return /^(0x[0-9a-f]+|\d+)$/i.test(last);
 }
 
-export function shouldIgnoreCors(url: URL) {
+export function isRestrictedURL(url: URL): boolean {
     if (__TEST__) {
         return false;
     }
-    const {host, port, protocol} = url;
+    const {port, protocol} = url;
     let hostname = url.hostname.replace(/\.+/g, '.');
     if (hostname.endsWith('.')) {
         hostname = hostname.slice(0, -1);
     }
-    if (!corsHosts.has(host)) {
-        corsHosts.add(host);
-    }
-    if (checkedOrigins.has(url.origin)) {
-        return false;
-    }
-    if (
-        corsHosts.size >= MAX_CORS_HOSTS ||
+    return (
         protocol !== 'https:' ||
         port !== '' ||
         !hostname.includes('.') ||
         localAliases.includes(hostname) ||
         localSubDomains.some((sub) => hostname.endsWith(sub)) ||
         isIPHost(hostname)
-    ) {
+    );
+}
+
+export function shouldIgnoreCors(url: URL): boolean {
+    if (__TEST__) {
+        return false;
+    }
+    const {host} = url;
+    if (!corsHosts.has(host)) {
+        corsHosts.add(host);
+    }
+    if (checkedOrigins.has(url.origin)) {
+        return false;
+    }
+    if (corsHosts.size >= MAX_CORS_HOSTS || isRestrictedURL(url)) {
         return true;
     }
     checkedOrigins.add(url.origin);

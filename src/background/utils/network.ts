@@ -1,8 +1,10 @@
-import {countRequestFailure, hasTooManyFailures, loadAsDataURL, loadAsText} from '../../utils/network';
+import {countRequestFailure, hasTooManyFailures, isRestrictedURL, loadAsDataURL, loadAsText, REDIRECT_ERROR} from '../../utils/network';
 import {isXMLHttpRequestSupported, isFetchSupported} from '../../utils/platform';
 import {getStringSize} from '../../utils/text';
 import {getDuration} from '../../utils/time';
 
+declare const __CHROMIUM_MV2__: boolean;
+declare const __CHROMIUM_MV3__: boolean;
 declare const __TEST__: boolean;
 
 interface RequestParams {
@@ -209,10 +211,24 @@ function createLimiter() {
 export interface FetchRequestParameters {
     url: string;
     responseType: 'data-url' | 'text';
-    mimeType?: string;
     origin?: string;
+    topOrigin?: string;
     forceCache?: boolean;
     originLoadable?: boolean;
+}
+
+const imageDataURLRegex = /^data:(image\/|(application|binary)\/octet-stream)/i;
+
+async function loadImage(url: string, forceCache?: boolean, originLoadable?: boolean): Promise<string> {
+    const dataURL = await loadAsDataURL(url, undefined, undefined, forceCache, originLoadable);
+    if (!imageDataURLRegex.test(dataURL)) {
+        throw new Error(`Mime type mismatch when loading ${url}`);
+    }
+    return dataURL;
+}
+
+async function loadCSS(url: string, forceCache?: boolean, originLoadable?: boolean): Promise<string> {
+    return await loadAsText(url, 'text/css', undefined, forceCache, originLoadable, true);
 }
 
 export function createFileLoader(): FileLoader {
@@ -222,8 +238,8 @@ export function createFileLoader(): FileLoader {
     };
 
     const loaders = {
-        'data-url': loadAsDataURL,
-        'text': loadAsText,
+        'data-url': loadImage,
+        'text': loadCSS,
     };
 
     const limiters = {
@@ -232,12 +248,19 @@ export function createFileLoader(): FileLoader {
     };
 
     async function get(options: FetchRequestParameters): Promise<FileLoaderResponse> {
-        const {url, responseType, mimeType, origin, forceCache, originLoadable} = options;
+        const {url, responseType, origin, topOrigin, forceCache, originLoadable} = options;
+        try {
+            if (isRestrictedURL(new URL(url))) {
+                return {error: new Error(`Loading ${url} is not allowed`)};
+            }
+        } catch (err) {
+            return {error: new Error(`Invalid URL ${url}`)};
+        }
         const cache = caches[responseType];
         const load = loaders[responseType];
         const limiter = limiters[responseType];
         const cached = forceCache !== false;
-        const key = `${cached ? 'c' : 'n'} ${origin ?? ''} ${url}`;
+        const key = `${cached ? 'c' : 'n'} ${topOrigin ?? ''} ${origin ?? ''} ${url}`;
         if (cache.has(key)) {
             const data = cache.get(key)!;
             return {data};
@@ -247,18 +270,22 @@ export function createFileLoader(): FileLoader {
             return {error: new Error(`Too many failed requests for ${origin}`)};
         }
 
-        if (limiter.loading(key)) {
-            return limiter.wait(key);
+        const limiterKey = `${originLoadable ? 'l' : 'f'} ${key}`;
+        if (limiter.loading(limiterKey)) {
+            return limiter.wait(limiterKey);
         }
 
         try {
-            const data = await load(url, mimeType, origin, forceCache, originLoadable);
-            cache.set(key, data);
-            limiter.loaded(key, data);
+            const data = await load(url, forceCache, originLoadable);
+            if (cached) {
+                cache.set(key, data);
+            }
+            limiter.loaded(limiterKey, data);
             return {data};
         } catch (error: any) {
-            limiter.failed(key, error);
-            if (origin) {
+            limiter.failed(limiterKey, error);
+            const canRetry = (__CHROMIUM_MV2__ || __CHROMIUM_MV3__) && originLoadable === false;
+            if (origin && !canRetry && error?.message !== REDIRECT_ERROR) {
                 countRequestFailure(origin, cached);
             }
             return {error};
