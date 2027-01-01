@@ -1,7 +1,8 @@
 import type {MessageBGtoCS, MessageCStoBG} from '../../definitions';
 import {MessageTypeBGtoCS, MessageTypeCStoBG} from '../../utils/message';
-import {countRequestFailure, hasTooManyFailures, loadAsDataURL, loadAsText, readResponseAsDataURL, REDIRECT_ERROR, shouldIgnoreCors} from '../../utils/network';
+import {countRequestFailure, hasTooManyFailures, isLocalURL, loadAsDataURL, loadAsText, readResponseAsDataURL, REDIRECT_ERROR, shouldIgnoreCors} from '../../utils/network';
 import {generateUID} from '../../utils/uid';
+import {injectPageHandlers} from '../utils/layout';
 
 declare const __CHROMIUM_MV2__: boolean;
 declare const __CHROMIUM_MV3__: boolean;
@@ -17,6 +18,7 @@ interface FetchRequest {
     mimeType?: string;
     origin: string;
     originLoadable?: boolean;
+    cachedOnly?: boolean;
 }
 
 const resolvers = new Map<string, (data: string) => void>();
@@ -68,7 +70,7 @@ function isReachable(url: URL): Promise<boolean> {
     return result;
 }
 
-function waitForElementLoad(element: SVGImageElement | HTMLLinkElement, startLoading: () => void): Promise<boolean> {
+function waitForElementLoad(element: HTMLImageElement | SVGImageElement | HTMLLinkElement, startLoading: () => boolean | void): Promise<boolean> {
     return new Promise((resolve) => {
         const done = (loaded: boolean) => {
             clearTimeout(timeout);
@@ -79,41 +81,83 @@ function waitForElementLoad(element: SVGImageElement | HTMLLinkElement, startLoa
         const timeout = setTimeout(() => done(false), REACH_TIMEOUT);
         element.onload = (e) => e.isTrusted && done(true);
         element.onerror = (e) => (e as Event).isTrusted && done(false);
-        startLoading();
+        if (startLoading() === false) {
+            done(false);
+        }
     });
 }
 
 const blockedImages = new Set<string>();
 
-document.addEventListener('securitypolicyviolation', (e) => {
+window.addEventListener('securitypolicyviolation', (e) => {
     if (e.isTrusted && e.disposition === 'enforce' && e.effectiveDirective === 'img-src') {
         blockedImages.add(e.blockedURI);
     }
 }, true);
 
-export function isImageBlocked(url: string): boolean {
-    return blockedImages.has(url.split('#')[0]);
+function shouldBlockImage(url: string): boolean {
+    try {
+        const pageURL = self.origin === 'null' ? location.href : self.origin;
+        return isLocalURL(new URL(url)) && !isLocalURL(new URL(pageURL));
+    } catch (err) {
+        return false;
+    }
 }
 
-let canUseProxy = false;
-document.addEventListener('__darkreader__inlineScriptsAllowed', () => canUseProxy = true, {once: true});
+function getReportedURL(url: string): string {
+    try {
+        const parsedURL = new URL(url);
+        parsedURL.username = '';
+        parsedURL.password = '';
+        return parsedURL.href.split('#')[0];
+    } catch (err) {
+        return url;
+    }
+}
 
-function canPageLoadImage(url: string): Promise<boolean> {
-    return new Promise((resolve) => {
-        const done = (loaded: boolean) => {
-            clearTimeout(timeout);
-            document.removeEventListener('__darkreader__imageCheckResponse', onResponse);
-            resolve(loaded);
-        };
-        const onResponse = ((e: CustomEvent) => {
-            if (e.detail?.url === url) {
-                done(e.detail.loaded === true);
-            }
-        }) as EventListener;
-        const timeout = setTimeout(() => done(false), REACH_TIMEOUT);
-        document.addEventListener('__darkreader__imageCheckResponse', onResponse);
-        document.dispatchEvent(new CustomEvent('__darkreader__imageCheckRequest', {detail: {url}}));
+export function isImageBlocked(url: string): boolean {
+    if (url.startsWith('data:')) {
+        return false;
+    }
+    return blockedImages.has(getReportedURL(url)) || (__FIREFOX_MV2__ && shouldBlockImage(url));
+}
+
+let checkChannel: HTMLElement | null = null;
+
+function getCheckChannel(): HTMLElement | null {
+    if (!checkChannel) {
+        if (__CHROMIUM_MV2__) {
+            injectPageHandlers();
+        }
+        const channel = document.createElement('div');
+        const event = new MouseEvent('__darkreader__loadChecksInit', {cancelable: true, relatedTarget: channel});
+        document.dispatchEvent(event);
+        if (event.defaultPrevented) {
+            checkChannel = channel;
+        }
+    }
+    return checkChannel;
+}
+
+if (__CHROMIUM_MV3__) {
+    getCheckChannel();
+}
+
+function requestPageLoad(element: HTMLImageElement | HTMLLinkElement): void {
+    getCheckChannel()?.dispatchEvent(new MouseEvent('__darkreader__loadCheckRequest', {relatedTarget: element}));
+}
+
+async function canPageLoadImage(url: string): Promise<boolean> {
+    const image = new Image();
+    image.dataset.url = url;
+    const loaded = await waitForElementLoad(image, () => {
+        requestPageLoad(image);
+        return image.hasAttribute('src');
     });
+    if (!image.hasAttribute('src')) {
+        throw new Error(`Unable to check image ${url}`);
+    }
+    return loaded && image.naturalWidth > 0 && image.currentSrc === new URL(url).href;
 }
 
 async function canLoadImage(url: string): Promise<boolean> {
@@ -123,32 +167,110 @@ async function canLoadImage(url: string): Promise<boolean> {
             image.setAttribute('href', url);
         });
     }
-    if (__CHROMIUM_MV3__ || (__CHROMIUM_MV2__ && canUseProxy)) {
+    if (__CHROMIUM_MV2__ || __CHROMIUM_MV3__) {
         return await canPageLoadImage(url);
     }
     return true;
 }
 
-async function canLoadCSS(url: string): Promise<boolean> {
-    const link = document.createElement('link');
-    link.classList.add('darkreader');
-    link.rel = 'stylesheet';
-    link.media = 'not all';
-    link.href = url;
+const allowedImageChecks = new Map<string, Promise<boolean>>();
+
+async function tryLoadImage(url: string): Promise<boolean> {
+    if (isImageBlocked(url)) {
+        return false;
+    }
+    const loaded = await canLoadImage(url);
+    await new Promise((resolve) => setTimeout(resolve));
+    if (!loaded) {
+        allowedImageChecks.delete(url);
+    }
+    return loaded && !isImageBlocked(url);
+}
+
+export function checkImageAllowed(url: string): Promise<boolean> {
+    let check = allowedImageChecks.get(url);
+    if (!check) {
+        check = tryLoadImage(url);
+        allowedImageChecks.set(url, check);
+    }
+    return check;
+}
+
+const failedImages = new Set<string>();
+
+function countImageFailure(request: FetchRequest): void {
+    if (isImageBlocked(request.url) || failedImages.has(request.url)) {
+        return;
+    }
+    failedImages.add(request.url);
+    countRequestFailure(request.origin, !chrome?.extension?.inIncognitoContext);
+}
+
+type CSSCheckResult = 'loaded' | 'failed' | 'unavailable';
+
+const removeHash = (url: string) => url.split('#')[0];
+
+function createPageLink(url: string): HTMLLinkElement {
+    if (__CHROMIUM_MV2__ || __CHROMIUM_MV3__) {
+        const link = document.createElement('link');
+        link.classList.add('darkreader');
+        link.rel = 'stylesheet';
+        link.media = 'not all';
+        link.dataset.url = url;
+        return link;
+    }
+    const container = document.createElement('div');
+    const href = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    container.innerHTML = `<link class="darkreader" rel="stylesheet" media="not all" href="${href}">`;
+    return container.firstElementChild as HTMLLinkElement;
+}
+
+async function tryLoadCSS(url: string): Promise<CSSCheckResult> {
+    const link = createPageLink(url);
+    const attrCount = link.hasAttribute('href') ? 0 : 1;
+    let isAvailable = true;
     let wasModified = false;
     const observer = new MutationObserver(() => {
         wasModified = true;
     });
     observer.observe(link, {attributes: true});
     const loaded = await waitForElementLoad(link, () => {
-        (document.head || document.documentElement).appendChild(link);
+        if (attrCount === 0) {
+            (document.head || document.documentElement).appendChild(link);
+        } else {
+            requestPageLoad(link);
+        }
+        isAvailable = link.isConnected;
+        wasModified = observer.takeRecords().length !== attrCount;
+        return isAvailable;
     });
-    if (observer.takeRecords().length > 0) {
-        wasModified = true;
-    }
+    wasModified ||= observer.takeRecords().length > 0;
     observer.disconnect();
+    const isExpected = removeHash(link.sheet?.href ?? '') === removeHash(new URL(url).href);
     link.remove();
-    return loaded && !wasModified;
+    if (!isAvailable) {
+        return 'unavailable';
+    }
+    return loaded && !wasModified && isExpected ? 'loaded' : 'failed';
+}
+
+const cssChecks = new Map<string, Promise<CSSCheckResult>>();
+
+export function checkCSSLoading(url: string): Promise<CSSCheckResult> {
+    if (__TEST__ && !__CHROMIUM_MV2__ && !__CHROMIUM_MV3__ && !__FIREFOX_MV2__ && !__THUNDERBIRD__) {
+        return Promise.resolve('loaded');
+    }
+    let check = cssChecks.get(url);
+    if (!check) {
+        check = tryLoadCSS(url).then((result) => {
+            if (result !== 'loaded') {
+                cssChecks.delete(url);
+            }
+            return result;
+        });
+        cssChecks.set(url, check);
+    }
+    return check;
 }
 
 function sendFetchMessage(request: FetchRequest, originLoadable: boolean): Promise<string> {
@@ -159,6 +281,17 @@ function sendFetchMessage(request: FetchRequest, originLoadable: boolean): Promi
         const data = {...request, originLoadable};
         chrome.runtime.sendMessage<MessageCStoBG>({type: MessageTypeCStoBG.FETCH, data, id});
     });
+}
+
+export async function readBgCache(request: FetchRequest): Promise<string | null> {
+    if (!__CHROMIUM_MV2__ && !__CHROMIUM_MV3__) {
+        return null;
+    }
+    try {
+        return await sendFetchMessage({...request, cachedOnly: true}, false);
+    } catch (err) {
+        return null;
+    }
 }
 
 async function fetchContent(request: FetchRequest): Promise<string> {
@@ -188,16 +321,27 @@ async function fetchContent(request: FetchRequest): Promise<string> {
     }
 }
 
+function getPluginFetch(): ((request: FetchRequest) => Promise<string>) | null {
+    if (!Object.prototype.hasOwnProperty.call(window, 'DarkReader')) {
+        return null;
+    }
+    const plugins = (window as any).DarkReader?.Plugins;
+    return plugins?.fetch ? (request) => plugins.fetch(request) : null;
+}
+
 export async function bgFetch(request: FetchRequest): Promise<string> {
-    if ((window as any).DarkReader?.Plugins?.fetch) {
-        return (window as any).DarkReader.Plugins.fetch(request);
+    const pluginFetch = getPluginFetch();
+    if (pluginFetch) {
+        return pluginFetch(request);
     }
     const parsedURL = new URL(request.url);
+    const isImage = request.responseType === 'data-url';
     if (shouldIgnoreCors(parsedURL)) {
         throw new Error('Cross-origin limit reached');
     }
-    if (request.responseType === 'data-url' && !(await canLoadImage(request.url))) {
+    if (isImage && !(await (__FIREFOX_MV2__ ? checkImageAllowed(request.url) : canLoadImage(request.url)))) {
         await new Promise((resolve) => setTimeout(resolve));
+        countImageFailure(request);
         throw new Error(`Image loading blocked ${request.url}`);
     }
     const originLoadable = isLoadable(parsedURL);
@@ -217,7 +361,7 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
             if (hasServiceWorker()) {
                 return await fetchContent(request);
             }
-            if (request.responseType === 'text' && !(await canLoadCSS(request.url))) {
+            if (request.responseType === 'text' && (await checkCSSLoading(request.url)) !== 'loaded') {
                 throw new Error('Cross-origin limit reached');
             }
             if (hasServiceWorker()) {
@@ -235,7 +379,7 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
             throw err;
         }
     }
-    if (__THUNDERBIRD__ && request.responseType === 'text' && !(await canLoadCSS(request.url))) {
+    if (__THUNDERBIRD__ && request.responseType === 'text' && (await checkCSSLoading(request.url)) !== 'loaded') {
         throw new Error('Cross-origin limit reached');
     }
     if (!__CHROMIUM_MV2__ && !__CHROMIUM_MV3__) {
