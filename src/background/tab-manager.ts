@@ -66,7 +66,10 @@ function getURLOrigin(url: string | undefined): string {
 }
 
 function getSenderOrigin(sender: chrome.runtime.MessageSender): string {
-    if (sender.origin && sender.origin !== 'null') {
+    if (sender.origin === 'null') {
+        return `null ${getURLOrigin(sender.url)} ${getURLOrigin(sender.tab?.url)}`;
+    }
+    if (sender.origin) {
         return sender.origin;
     }
     return getURLOrigin(sender.url);
@@ -271,7 +274,8 @@ export default class TabManager {
                     const topOrigin = getURLOrigin(sender.tab?.url);
                     const originLoadable = message.data.originLoadable === true;
                     const forceCache = sender.tab ? !sender.tab.incognito : false;
-                    const params = {url, responseType, origin, topOrigin, forceCache, originLoadable};
+                    const cachedOnly = message.data.cachedOnly === true;
+                    const params = {url, responseType, origin, topOrigin, forceCache, originLoadable, cachedOnly};
                     if (!TabManager.fileLoader) {
                         TabManager.fileLoader = createFileLoader();
                     }
@@ -462,13 +466,15 @@ export default class TabManager {
             .filter((tab) => !TabManager.tabs[tab.id!])
             .forEach((tab) => {
                 if (__CHROMIUM_MV3__) {
-                    chrome.scripting.executeScript({
-                        target: {
-                            tabId: tab.id!,
-                            allFrames: true,
-                        },
-                        files: ['/inject/index.js'],
-                    }, () => logInfo('Could not update content script in tab', tab, chrome.runtime.lastError));
+                    const target = {tabId: tab.id!, allFrames: true};
+                    const onInjected = () => {
+                        const {lastError} = chrome.runtime;
+                        lastError && logInfo('Could not update content script in tab', tab, lastError);
+                    };
+                    chrome.scripting.executeScript({target, files: ['/inject/proxy.js'], world: 'MAIN'}, () => {
+                        onInjected();
+                        chrome.scripting.executeScript({target, files: ['/inject/index.js']}, onInjected);
+                    });
                 } else {
                     chrome.tabs.executeScript(tab.id!, {
                         runAt: 'document_start',
