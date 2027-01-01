@@ -5,15 +5,17 @@ import {isShadowDomSupported} from '../../utils/platform';
 import {throttle} from '../../utils/throttle';
 import {getDuration} from '../../utils/time';
 import {getAbsoluteURL} from '../../utils/url';
-import {iterateShadowHosts, createOptimizedTreeObserver, isReadyStateComplete, addReadyStateCompleteListener, addDOMReadyListener, isDOMReady, calculateLayout} from '../utils/dom';
+import {iterateShadowHosts, createOptimizedTreeObserver, isReadyStateComplete, addReadyStateCompleteListener, addDOMReadyListener, isDOMReady} from '../utils/dom';
+import {calculateLayout, getRenderedSizes} from '../utils/layout';
 import {logWarn} from '../utils/log';
 
-import {iterateCSSDeclarations} from './css-rules';
+import {escapeCSSURLValue, iterateCSSDeclarations} from './css-rules';
 import {getImageDetails} from './image';
 import {getModifiableCSSDeclaration} from './modify-css';
 import type {CSSVariableModifier, ModifiedVarDeclaration} from './variables';
 import {variablesStore} from './variables';
 
+declare const __FIREFOX_MV2__: boolean;
 declare const __PLUS__: boolean;
 
 interface Overrides {
@@ -134,7 +136,10 @@ export const INLINE_STYLE_SELECTOR = INLINE_STYLE_ATTRS.map((attr) => `[${attr}]
 
 export function getInlineOverrideStyle(): string {
     const allOverrides = overridesList.concat(Object.values(shorthandOverrides));
-    return allOverrides.map(({dataAttr, customProp, cssProp}) => {
+    return allOverrides.filter(({cssProp}) => !(__FIREFOX_MV2__ && cssProp === 'background-image')).map(({dataAttr, customProp, cssProp}) => {
+        if (__FIREFOX_MV2__ && cssProp === 'background') {
+            cssProp = 'background-color';
+        }
         return [
             `[${dataAttr}] {`,
             `  ${cssProp}: var(${customProp}) !important;`,
@@ -145,6 +150,12 @@ export function getInlineOverrideStyle(): string {
         '    filter: invert(100%) hue-rotate(180deg);',
         '}',
     ]).join('\n');
+}
+
+export function getInlineImageRules(): string[] {
+    return [overrides['background-image'], shorthandOverrides['background']].map(({dataAttr, customProp, cssProp}) => {
+        return `[${dataAttr}] { ${cssProp}: var(${customProp}) !important; }`;
+    });
 }
 
 function getInlineStyleElements(root: Node) {
@@ -572,7 +583,7 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
         element.getAttribute('background') !== ''
     ) {
         const url = getAbsoluteURL(location.href, element.getAttribute('background') ?? '');
-        const value = `url("${url}")`;
+        const value = `url("${escapeCSSURLValue(url)}")`;
         overrideValue('background', '', 'background-image', 'background-image', url, value);
     }
 
@@ -600,17 +611,12 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
                     // the DOM is not in the `complete` readystate, it will cause the layout to be drawn
                     // and it will cause a layout of unstyled content which results in white flashes.
                     // Therefore, check if the DOM is at the `complete` readystate.
-                    const handleSVGElement = () => {
+                    const handleSVGSizes = (root: SVGSVGElement, getSize: (el: Element) => DOMRectReadOnly) => {
                         let isSVGSmall = false;
-                        const root = getSVGElementRoot(element);
-                        if (!root) {
-                            return;
-                        }
-                        calculateLayout();
                         if (svgRootSizeTestResults.has(root)) {
                             isSVGSmall = svgRootSizeTestResults.get(root)!;
                         } else {
-                            const svgBounds = root.getBoundingClientRect();
+                            const svgBounds = getSize(root);
                             isSVGSmall = svgBounds.width * svgBounds.height <= SMALL_SVG_THRESHOLD ** 2;
                             svgRootSizeTestResults.set(root, isSVGSmall);
                         }
@@ -618,10 +624,25 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
                         if (isSVGSmall) {
                             isBg = false;
                         } else {
-                            const {width, height} = element.getBoundingClientRect();
+                            const {width, height} = getSize(element);
                             isBg = (width > SMALL_SVG_THRESHOLD || height > SMALL_SVG_THRESHOLD);
                         }
                         overrideValue('fill', '', 'fill', isBg ? 'background-color' : 'color', value, value);
+                    };
+                    const handleSVGElement = () => {
+                        const root = getSVGElementRoot(element);
+                        if (!root) {
+                            return;
+                        }
+                        if (calculateLayout(element)) {
+                            handleSVGSizes(root, (el) => el.getBoundingClientRect());
+                            return;
+                        }
+                        getRenderedSizes([root, element]).then(([rootSize, size]) => {
+                            if (element.getAttribute('fill') === value) {
+                                handleSVGSizes(root, (el) => el === root ? rootSize : size);
+                            }
+                        });
                     };
 
                     if (isReadyStateComplete()) {
