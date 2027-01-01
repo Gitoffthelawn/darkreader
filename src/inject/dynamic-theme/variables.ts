@@ -1,6 +1,7 @@
 import type {Theme} from '../../definitions';
 import type {RGBA} from '../../utils/color';
 import {getRGBValues, parseColorWithCache} from '../../utils/color';
+import {joinCSSTokens, maskCSSStrings, removeCSSComments} from '../../utils/css-text/css-text';
 import {getParenthesesRange} from '../../utils/text';
 
 import {iterateCSSRules, iterateCSSDeclarations} from './css-rules';
@@ -174,24 +175,7 @@ export class VariablesStore {
                         return;
                     }
                     const property = varNameWrapper(varName);
-                    let modifiedValue: string;
-                    if (isVarDependant(sourceValue)) {
-                        if (isConstructedColorVar(sourceValue)) {
-                            let value = insertVarValues(sourceValue, this.unstableVarValues);
-                            if (!value) {
-                                value = typeNum === VAR_TYPE_BG_COLOR ? '#ffffff' : '#000000';
-                            }
-                            modifiedValue = colorModifier(value, theme);
-                        } else {
-                            modifiedValue = replaceCSSVariablesNames(
-                                sourceValue,
-                                (v) => varNameWrapper(v),
-                                (fallback) => colorModifier(fallback, theme),
-                            );
-                        }
-                    } else {
-                        modifiedValue = colorModifier(sourceValue, theme);
-                    }
+                    const modifiedValue = this.modifyColorVariable(sourceValue, typeNum, varNameWrapper, colorModifier, theme);
                     declarations.push({
                         property,
                         value: modifiedValue,
@@ -257,6 +241,30 @@ export class VariablesStore {
                 onTypeChange: {addListener, removeListeners},
             };
         };
+    }
+
+    private modifyColorVariable(
+        sourceValue: string,
+        typeNum: number,
+        varNameWrapper: (name: string) => string,
+        colorModifier: (c: string, t: Theme) => string,
+        theme: Theme,
+    ) {
+        if (!isVarDependant(sourceValue)) {
+            return colorModifier(sourceValue, theme);
+        }
+        if (isConstructedColorVar(sourceValue)) {
+            let value = insertVarValues(sourceValue, this.unstableVarValues);
+            if (!value) {
+                value = typeNum === VAR_TYPE_BG_COLOR ? '#ffffff' : '#000000';
+            }
+            return colorModifier(value, theme);
+        }
+        return replaceCSSVariablesNames(
+            sourceValue,
+            (v) => varNameWrapper(v),
+            (fallback) => colorModifier(fallback, theme),
+        );
     }
 
     getModifierForVarDependant(property: string, sourceValue: string, rule?: CSSStyleRule): CSSValueModifier | null {
@@ -624,13 +632,13 @@ export class VariablesStore {
         iterateCSSDeclarations(document.documentElement.style, (property, value) => {
             if (isVariable(property)) {
                 if (this.isVarType(property, VAR_TYPE_BG_COLOR)) {
-                    declarations.set(wrapBgColorVariableName(property), tryModifyBgColor(value, theme));
+                    declarations.set(wrapBgColorVariableName(property), this.modifyColorVariable(value, VAR_TYPE_BG_COLOR, wrapBgColorVariableName, tryModifyBgColor, theme));
                 }
                 if (this.isVarType(property, VAR_TYPE_TEXT_COLOR)) {
-                    declarations.set(wrapTextColorVariableName(property), tryModifyTextColor(value, theme));
+                    declarations.set(wrapTextColorVariableName(property), this.modifyColorVariable(value, VAR_TYPE_TEXT_COLOR, wrapTextColorVariableName, tryModifyTextColor, theme));
                 }
                 if (this.isVarType(property, VAR_TYPE_BORDER_COLOR)) {
-                    declarations.set(wrapBorderColorVariableName(property), tryModifyBorderColor(value, theme));
+                    declarations.set(wrapBorderColorVariableName(property), this.modifyColorVariable(value, VAR_TYPE_BORDER_COLOR, wrapBorderColorVariableName, tryModifyBorderColor, theme));
                 }
                 this.subscribeForVarTypeChange(property, this.onRootVariableDefined);
             }
@@ -638,7 +646,7 @@ export class VariablesStore {
         const cssLines: string[] = [];
         cssLines.push(':root {');
         for (const [property, value] of declarations) {
-            if (!/[;{}]/.test(value)) {
+            if (/[;{}]/.test(value)) {
                 continue;
             }
             cssLines.push(`    ${CSS.escape(property)}: ${value};`);
@@ -685,17 +693,22 @@ function getVariableRange(input: string, searchStart = 0): Range | null {
 
 function getVariablesMatches(input: string): VariableMatch[] {
     const ranges: VariableMatch[] = [];
+    const masked = maskCSSStrings(input);
     let i = 0;
     let range: Range | null;
-    while ((range = getVariableRange(input, i))) {
+    while ((range = getVariableRange(masked, i))) {
         const {start, end} = range;
         ranges.push({start, end, value: input.substring(start, end)});
-        i = range.end + 1;
+        i = range.end;
     }
     return ranges;
 }
 
-function replaceVariablesMatches(input: string, replacer: (match: string, count: number) => string | null) {
+function replaceVariablesMatches(
+    input: string,
+    replacer: (match: string, count: number) => string | null,
+    join = (parts: string[]) => parts.join(''),
+) {
     const matches = getVariablesMatches(input);
     const matchesCount = matches.length;
     if (matchesCount === 0) {
@@ -704,19 +717,19 @@ function replaceVariablesMatches(input: string, replacer: (match: string, count:
 
     const inputLength = input.length;
     const replacements = matches.map((m) => replacer(m.value, matches.length));
-    const parts: Array<string | null> = [];
+    const parts: string[] = [];
     parts.push(input.substring(0, matches[0].start));
     for (let i = 0; i < matchesCount; i++) {
-        parts.push(replacements[i]);
+        parts.push(replacements[i] ?? '');
         const start = matches[i].end;
         const end = i < matchesCount - 1 ? matches[i + 1].start : inputLength;
         parts.push(input.substring(start, end));
     }
-    return parts.join('');
+    return join(parts);
 }
 
 function getVariableNameAndFallback(match: string) {
-    const commaIndex = match.indexOf(',');
+    const commaIndex = maskCSSStrings(match).indexOf(',');
     let name: string;
     let fallback: string;
     if (commaIndex >= 0) {
@@ -904,6 +917,10 @@ function tryModifyBorderColor(color: string, theme: Theme) {
 const MAX_VARIABLE_SUBSTITUTIONS = 100000;
 const MAX_VARIABLE_DEPTH = 1000;
 
+function removeComments(value: string) {
+    return value.includes('/*') ? removeCSSComments(value) : value;
+}
+
 function insertVarValues(source: string, varValues: Map<string, string>, stack = new Set<string>(), cache = new Map<string, string | null>(), depth = 0) {
     if (depth > MAX_VARIABLE_DEPTH) {
         return null;
@@ -921,7 +938,7 @@ function insertVarValues(source: string, varValues: Map<string, string>, stack =
                 if (isVarDependant(varValue)) {
                     inserted = insertVarValues(varValue, varValues, stack, cache, depth + 1);
                 } else {
-                    inserted = varValue;
+                    inserted = removeComments(varValue);
                 }
                 stack.delete(name);
                 cache.set(name, inserted);
@@ -940,7 +957,7 @@ function insertVarValues(source: string, varValues: Map<string, string>, stack =
         return inserted;
     };
 
-    const replaced = replaceVariablesMatches(source, matchReplacer);
+    const replaced = replaceVariablesMatches(removeComments(source), matchReplacer, joinCSSTokens);
     if (containsUnresolvedVar || replaced.length > MAX_VARIABLE_SUBSTITUTIONS) {
         return null;
     }

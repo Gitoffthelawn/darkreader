@@ -1,5 +1,5 @@
 import {forEach} from '../../utils/array';
-import {createCSSMatcher, createCSSReplacer} from '../../utils/css-text/css-text';
+import {createCSSMatcher, createCSSReplacer, cssStringRegex, cssURLKeyword, getCSSAtRuleRange, maskCSSStrings, removeCSSComments, unescapeCSS} from '../../utils/css-text/css-text';
 import {isContainerRuleSupported, isLayerRuleSupported, isSafari} from '../../utils/platform';
 import {escapeRegExpSpecialChars} from '../../utils/text';
 import {parseURL, getAbsoluteURL} from '../../utils/url';
@@ -77,19 +77,26 @@ const shorthandVarDependantProperties = [
 ];
 
 const shorthandVarDepPropRegexps = isSafari ? shorthandVarDependantProperties.map((prop) => {
-    const regexp = new RegExp(`${prop}:\\s*(.*?)\\s*;`);
+    const regexp = new RegExp(`(?:^|[\\s;])${prop}:\\s*([^;]*)`);
     return [prop, regexp] as [string, RegExp];
 }) : null;
 
-export function iterateCSSDeclarations(style: CSSStyleDeclaration, iterate: (property: string, value: string) => void): void {
+export function iterateCSSDeclarations(style: CSSStyleDeclaration, callback: (property: string, value: string) => void): void {
     const cssText = style.cssText;
+    const iterate = cssText.includes('/*') ? (property: string, value: string) => {
+        const cleanValue = value.includes('/*') ? removeCSSComments(value).trim() : value;
+        cleanValue && callback(property, cleanValue);
+    } : callback;
     if (cssText.includes('var(')) {
         if (isSafari) {
             // Safari doesn't show shorthand properties' values
+            const cleanText = removeCSSComments(cssText);
+            const maskedText = maskCSSStrings(cleanText);
             shorthandVarDepPropRegexps!.forEach(([prop, regexp]) => {
-                const match = cssText.match(regexp);
+                const match = maskedText.match(regexp);
                 if (match && match[1]) {
-                    const val = match[1].trim();
+                    const end = match.index! + match[0].length;
+                    const val = cleanText.substring(end - match[1].length, end).trim();
                     iterate(prop, val);
                 }
             });
@@ -124,6 +131,16 @@ export function iterateCSSDeclarations(style: CSSStyleDeclaration, iterate: (pro
     });
 }
 
+let maskedSource = {source: '', cleanText: '', maskedText: ''};
+
+function getMaskedSource(source: string) {
+    if (maskedSource.source !== source) {
+        const cleanText = removeCSSComments(source);
+        maskedSource = {source, cleanText, maskedText: maskCSSStrings(cleanText)};
+    }
+    return maskedSource;
+}
+
 // `rule.cssText` fails when the rule has both
 // `background: var()` and `background-*`.
 // This fix retrieves the source value from CSS text,
@@ -138,10 +155,19 @@ function handleEmptyShorthand(shorthand: string, style: CSSStyleDeclaration, ite
             let escapedSelector = escapeRegExpSpecialChars(parentRule.selectorText);
             escapedSelector = escapedSelector.replaceAll(/\s+/g, '\\s*'); // Space count can differ
             escapedSelector = escapedSelector.replaceAll(/::/g, '::?'); // ::before can be :before
-            const regexp = new RegExp(`${escapedSelector}\\s*{[^}]*${shorthand}:\\s*([^;}]+)`);
-            const match = sourceCSSText.match(regexp);
-            if (match) {
-                iterate(shorthand, match[1]);
+            const {cleanText, maskedText} = getMaskedSource(sourceCSSText);
+            const selectorRegex = new RegExp(`${escapedSelector}\\s*{`, 'g');
+            const valueRegex = new RegExp(`[^}]*[\\s;{]${shorthand}:\\s*([^;}]+)`, 'y');
+            while (selectorRegex.test(cleanText)) {
+                // Skip text inside strings
+                const blockStart = selectorRegex.lastIndex - 1;
+                valueRegex.lastIndex = blockStart;
+                const match = maskedText[blockStart] === '{' && valueRegex.exec(maskedText);
+                if (match) {
+                    const end = valueRegex.lastIndex;
+                    iterate(shorthand, cleanText.substring(end - match[1].length, end).trim());
+                    break;
+                }
             }
         } else if (shorthand === 'background') {
             iterate('background-color', '#ffffff');
@@ -150,15 +176,20 @@ function handleEmptyShorthand(shorthand: string, style: CSSStyleDeclaration, ite
     }
 }
 
-export const cssURLRegex = /url\((?:'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|(?:\\[\s\S]|[^)\\])*?)\)/g;
-const cssImportRegex = /@import\s*(?:url\((?:'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|(?:\\[\s\S]|[^)\\])*)\)|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*")[^;{]*(?:;|\{[^}]*\})?/gi;
+const cssWhitespace = '[ \\t\\n\\r\\f]';
+const nonPrintable = '\\x01-\\x08\\x0b\\x0e-\\x1f\\x7f';
+const unquotedURLChar = `[^"'()\\\\ \\t\\n\\r\\f${nonPrintable}]`;
+const unquotedURL = `(?=[^"'() \\t\\n\\r\\f])${unquotedURLChar}*(?:\\\\(?:[0-9a-f]{1,6}(?:\\r\\n|${cssWhitespace})|[^\\n\\r\\f])${unquotedURLChar}*)*`;
+const cssURL = `${cssURLKeyword}\\(${cssWhitespace}*(?:(?:${cssStringRegex.source}|${unquotedURL})${cssWhitespace}*)?\\)`;
+const cssURLRegex = new RegExp(cssURL, 'gi');
+const cssURLValueRegex = new RegExp(`^(?:${cssURLKeyword}\\()?${cssWhitespace}*(?:(${cssStringRegex.source})|(${unquotedURL}))?${cssWhitespace}*\\)?$`, 'i');
+const importGap = `(?:${cssWhitespace}|/\\*\\*/)`;
+const cssImportStartRegex = new RegExp(`@import(?:${importGap}*(?:${cssStringRegex.source})|${importGap}+${cssURL})`, 'gi');
 
-// First try to extract the CSS URL value. Then do some post fixes, like unescaping
-// backslashes in the URL. (Chromium don't handle this natively). Remove all newlines
-// beforehand, otherwise `.` will fail matching the content within the url, as it
-// doesn't match any linebreaks.
 export function getCSSURLValue(cssURL: string): string {
-    return cssURL.trim().replace(/[\n\r\\]+/g, '').replace(/^url\((.*)\)$/, '$1').trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1').replace(/(?:\\(.))/g, '$1');
+    const match = cssURL.match(cssURLValueRegex);
+    const value = match ? (match[1]?.slice(1, -1) ?? match[2] ?? '') : cssURL;
+    return unescapeCSS(value).replace(/[\n\r]+/g, '');
 }
 
 export function getCSSBaseBath(url: string): string {
@@ -166,11 +197,43 @@ export function getCSSBaseBath(url: string): string {
     return `${cssURL.origin}${cssURL.pathname.replace(/\?.*$/, '').replace(/(\/)([^\/]+)$/i, '$1')}`;
 }
 
+const controlCharsRegex = new RegExp(`[\\f${nonPrintable}]`, 'g');
+
 export function escapeCSSURLValue(url: string): string {
-    return url.replace(/[\\"']/g, '\\$&').replace(/[\n\r]+/g, '');
+    return url
+        .replace(/[\\"']/g, '\\$&')
+        .replace(/[\n\r]+/g, '')
+        .replace(controlCharsRegex, (char) => `\\${char.charCodeAt(0).toString(16)} `);
 }
 
-export const getCSSImports = createCSSMatcher(cssImportRegex);
+const matchCSSImportStarts = createCSSMatcher(cssImportStartRegex);
+
+export function getCSSImports(cssText: string): Array<{text: string; offset: number}> {
+    const starts = matchCSSImportStarts(cssText);
+    if (starts.length === 0) {
+        return [];
+    }
+    const maskedText = maskCSSStrings(cssText);
+    const imports: Array<{text: string; offset: number}> = [];
+    let prevEnd = 0;
+    starts.forEach(({text, offset}) => {
+        if (offset < prevEnd) {
+            return;
+        }
+        const {end, hasBlock} = getCSSAtRuleRange(maskedText, offset + text.length);
+        prevEnd = end;
+        if (!hasBlock) {
+            imports.push({text: cssText.substring(offset, end), offset});
+        }
+    });
+    return imports;
+}
+
+export const matchCSSURLs = createCSSMatcher(cssURLRegex);
+
+export function getCSSURLs(cssText: string): string[] {
+    return matchCSSURLs(cssText).map(({text}) => text);
+}
 
 const replaceCSSUrls = createCSSReplacer(cssURLRegex);
 
@@ -185,12 +248,6 @@ export function replaceCSSRelativeURLsWithAbsolute($css: string, cssBasePath: st
             return match;
         }
     });
-}
-
-const replaceCSSFontFaces = createCSSReplacer(/@font-face\s*{[^}"']*(?:(?:"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^'\\]*(?:\\[\s\S][^'\\]*)*')[^}"']*)*}/g);
-
-export function replaceCSSFontFace($css: string): string {
-    return replaceCSSFontFaces($css, () => '');
 }
 
 const styleRules = new WeakSet<CSSRule>();
