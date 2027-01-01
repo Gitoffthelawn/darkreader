@@ -25,7 +25,7 @@ export function parseColorWithCache($color: string): RGBA | null {
     if (rgbaParseCache.has(key)) {
         return rgbaParseCache.get(key)!;
     }
-    if ($color.includes('calc(')) {
+    if ($color.includes('calc(') && !nonColorRegex.test($color)) {
         $color = lowerCalcExpression($color);
     }
     const color = parse($color);
@@ -147,6 +147,8 @@ const rgbMatch = /^rgba?\([^\(\)]+\)$/;
 const hslMatch = /^hsla?\([^\(\)]+\)$/;
 const hexMatch = /^#[0-9a-f]+$/i;
 
+const nonColorRegex = /["'\\{};]|url\(/i;
+
 const supportedColorFuncs = [
     'color',
     'color-mix',
@@ -159,6 +161,9 @@ const supportedColorFuncs = [
 
 export function parse($color: string): RGBA | null {
     const c = $color.trim().toLowerCase();
+    if (nonColorRegex.test(c)) {
+        return null;
+    }
     if (c.includes('(from ')) {
         if (c.indexOf('(from') !== c.lastIndexOf('(from')) {
             return null;
@@ -681,7 +686,19 @@ function domParseColor($color: string) {
         canvas.height = 1;
         context = canvas.getContext('2d', {willReadFrequently: true})!;
     }
+
+    context.fillStyle = '#fff';
     context.fillStyle = $color;
+    const colorA = context.fillStyle;
+
+    context.fillStyle = '#000';
+    context.fillStyle = $color;
+    const colorB = context.fillStyle;
+
+    if (colorA !== colorB) {
+        return null;
+    }
+    context.clearRect(0, 0, 1, 1);
     context.fillRect(0, 0, 1, 1);
     const d = context.getImageData(0, 0, 1, 1).data;
     const color = `rgba(${d[0]}, ${d[1]}, ${d[2]}, ${(d[3] / 255).toFixed(2)})`;

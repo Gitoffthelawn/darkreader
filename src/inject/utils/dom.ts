@@ -382,6 +382,11 @@ export function createOptimizedTreeObserver(root: Document | ShadowRoot, callbac
     };
 }
 
-export function calculateLayout(): void {
-    document.dispatchEvent(new CustomEvent('__darkreader__calculateLayout'));
+let wereListenersCalled = false;
+window.addEventListener('__darkreader__listenersCheck', () => wereListenersCalled = true, true);
+
+export function areListenersAlive(): boolean {
+    wereListenersCalled = false;
+    document.dispatchEvent(new CustomEvent('__darkreader__listenersCheck'));
+    return wereListenersCalled;
 }
