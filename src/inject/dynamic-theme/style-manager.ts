@@ -1,16 +1,17 @@
 import type {Theme} from '../../definitions';
 import {forEach} from '../../utils/array';
-import {removeCSSComments} from '../../utils/css-text/css-text';
+import {cssStringRegex, maskCSSStrings, removeCSSComments} from '../../utils/css-text/css-text';
 import {loadAsText} from '../../utils/network';
 import {isShadowDomSupported, isSafari, isFirefox} from '../../utils/platform';
+import {getParenthesesRange} from '../../utils/text';
 import {getAbsoluteURL, isRelativeHrefOnAbsolutePath} from '../../utils/url';
 import {readCSSFetchCache, writeCSSFetchCache} from '../cache';
-import {watchForNodePosition, removeNode, iterateShadowHosts, addReadyStateCompleteListener} from '../utils/dom';
+import {watchForNodePosition, removeNode, iterateShadowHosts, addReadyStateCompleteListener, areListenersAlive} from '../utils/dom';
 import {logInfo, logWarn} from '../utils/log';
 
-import {replaceCSSRelativeURLsWithAbsolute, replaceCSSFontFace, getCSSURLValue, getCSSImports, cssURLRegex, getCSSBaseBath, ignoredMedia} from './css-rules';
+import {replaceCSSRelativeURLsWithAbsolute, getCSSURLValue, getCSSImports, getCSSURLs, getCSSBaseBath, ignoredMedia, isImportRule} from './css-rules';
 import {getStyleInjectionMode, injectStyleAway} from './injection';
-import {bgFetch} from './network';
+import {bgFetch, checkCSSLoading, readBgCache} from './network';
 import {createStyleSheetModifier} from './stylesheet-modifier';
 import {createSheetWatcher} from './watch/sheet-changes';
 
@@ -78,6 +79,10 @@ const hostsBreakingOnSVGStyleOverride = [
     'www.onet.pl',
 ];
 
+function isStyleSheetRel(rel: string): boolean {
+    return rel.toLowerCase().split(/[ \t\n\r\f]+/).includes('stylesheet');
+}
+
 export function shouldManageStyle(element: Node | null): boolean {
     return (
         (
@@ -85,8 +90,7 @@ export function shouldManageStyle(element: Node | null): boolean {
             (element instanceof SVGStyleElement && !hostsBreakingOnSVGStyleOverride.includes(location.hostname)) ||
             (
                 element instanceof HTMLLinkElement &&
-                Boolean(element.rel) &&
-                element.rel.toLowerCase().includes('stylesheet') &&
+                isStyleSheetRel(element.rel) &&
                 Boolean(element.getAttribute('href')?.trim()) &&
                 !element.disabled &&
                 (isFirefox ? !element.href.startsWith('moz-extension://') : true) &&
@@ -151,6 +155,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
     const isAsyncCancelled = () => cancelAsyncOperations;
 
     const sheetModifier = createStyleSheetModifier();
+    let isSyncStylePrivileged = Boolean(syncStyle);
 
     const observer = new MutationObserver((mutations) => {
         if (mutations.some((m) => m.type === 'characterData') && containsCSSImport()) {
@@ -158,7 +163,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
             // may still be loading and contain @import later.
             if (element.sheet) {
                 const cssText = (element.textContent ?? '').trim();
-                createOrUpdateCORSCopy(cssText, location.href).then(update);
+                createOrUpdateCORSCopy(cssText, getCSSBaseBath(element.baseURI)).then(update);
             } else {
                 waitForStyleLoad();
             }
@@ -182,7 +187,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
         stopWaitingForStyleLoad();
         if (element.sheet && containsCSSImport()) {
             const cssText = element.textContent!.trim();
-            createOrUpdateCORSCopy(cssText, getCSSBaseBath(location.href)).then(update);
+            createOrUpdateCORSCopy(cssText, getCSSBaseBath(element.baseURI)).then(update);
         }
     }
 
@@ -285,6 +290,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
         let cssBasePath: string;
 
         if (element instanceof HTMLLinkElement) {
+            let isLoaded = false;
             let [cssRules, accessError] = getRulesOrError();
             if (accessError) {
                 logWarn(accessError);
@@ -297,7 +303,9 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
             ) {
                 try {
                     logInfo(`Linkelement ${loadingLinkId} is not loaded yet and thus will be await for`, element);
-                    await linkLoading(element, loadingLinkId);
+                    const {href} = element;
+                    const isTrusted = await linkLoading(element, loadingLinkId);
+                    isLoaded = isTrusted && element.href === href;
                 } catch (err) {
                     // NOTE: Some @import resources can fail,
                     // but the style sheet can still be valid.
@@ -321,17 +329,22 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
                 if (!hasImports(cssRules, false)) {
                     return cssRules;
                 }
-            } else if (element.integrity) {
+            } else if (element.integrity || !element.sheet) {
                 return null;
             }
 
-            try {
-                cssText = await loadText(element.href);
-            } catch (err) {
-                logWarn(err);
-                cssText = '';
+            const sheetURL = element.sheet?.href || element.href;
+            if (cssRules && element.integrity) {
+                cssText = Array.from(cssRules).map((rule) => rule.cssText).join('\n');
+            } else {
+                try {
+                    cssText = await loadLinkText(sheetURL, isLoaded);
+                } catch (err) {
+                    logWarn(err);
+                    cssText = '';
+                }
             }
-            cssBasePath = getCSSBaseBath(element.href);
+            cssBasePath = getCSSBaseBath(sheetURL);
             if (cancelAsyncOperations) {
                 return null;
             }
@@ -341,7 +354,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
                 return null;
             }
             cssText = element.textContent!.trim();
-            cssBasePath = getCSSBaseBath(location.href);
+            cssBasePath = getCSSBaseBath(element.baseURI);
         } else {
             return null;
         }
@@ -359,7 +372,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
             // Sometimes cross-origin stylesheets are protected from direct access
             // so need to load CSS text and insert it into style element
             try {
-                const fullCSSText = await replaceCSSImports(cssText, cssBasePath);
+                const fullCSSText = await replaceCSSImports(cssText, cssBasePath, element.sheet);
                 if (corsCopies.has(element)) {
                     if ((corsCopiesTextLengths.get(element) ?? 0) < fullCSSText.length) {
                         corsCopies.get(element)!.replaceSync(fullCSSText);
@@ -435,6 +448,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
 
             if (!syncStyle) {
                 createSyncStyle();
+                isSyncStylePrivileged = false;
             }
 
             syncStylePositionWatcher && syncStylePositionWatcher.stop();
@@ -447,6 +461,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
             // is initially set to an empty string.
             if (syncStyle!.sheet == null) {
                 syncStyle!.textContent = '';
+                isSyncStylePrivileged = true;
             }
 
             const sheet = syncStyle!.sheet;
@@ -475,6 +490,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
                 ignoreImageAnalysis,
                 force,
                 isAsyncCancelled,
+                isSheetPrivileged: () => isSyncStylePrivileged,
             });
             isOverrideEmpty = __PLUS__ ? false : (!syncStyle!.sheet || syncStyle!.sheet!.cssRules.length === 0);
             if (sheetModifier.shouldRebuildStyle()) {
@@ -583,17 +599,17 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
 }
 
 async function linkLoading(link: HTMLLinkElement, loadingId: number) {
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<boolean>((resolve, reject) => {
         const cleanUp = () => {
             link.removeEventListener('load', onLoad);
             link.removeEventListener('error', onError);
             rejectorsForLoadingLinks.delete(loadingId);
         };
 
-        const onLoad = () => {
+        const onLoad = (e: Event) => {
             cleanUp();
             logInfo(`Linkelement ${loadingId} has been loaded`);
-            resolve();
+            resolve(e.isTrusted);
         };
 
         const onError = () => {
@@ -613,42 +629,93 @@ async function linkLoading(link: HTMLLinkElement, loadingId: number) {
     });
 }
 
+const importStringRegex = new RegExp(`^@import(?:\\s|/\\*\\*/)*(${cssStringRegex.source})`, 'i');
+const importSourceRegex = new RegExp(`${cssStringRegex.source}|url\\((?:\\\\[\\s\\S]|[^)\\\\])*\\)`, 'gi');
+
 function getCSSImportURL(importDeclaration: string) {
-    const urlMatch = importDeclaration.match(cssURLRegex);
-    if (urlMatch) {
-        return getCSSURLValue(urlMatch[0]);
-    }
-    const stringMatch = importDeclaration.match(/@import\s*('(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*")/i);
+    const stringMatch = importDeclaration.match(importStringRegex);
     if (stringMatch) {
         return getCSSURLValue(stringMatch[1]);
     }
-    return '';
+    const [cssURL] = getCSSURLs(importDeclaration);
+    return cssURL ? getCSSURLValue(cssURL) : '';
+}
+
+function isCSSImportSupported(importDeclaration: string): boolean {
+    const masked = maskCSSStrings(importDeclaration);
+    if (importDeclaration.replace(importSourceRegex, '').includes('\\')) {
+        return false;
+    }
+    const match = masked.match(/(?:^|[^\w\-])supports\(/i);
+    if (!match) {
+        return true;
+    }
+    const range = getParenthesesRange(masked, match.index! + match[0].length - 1);
+    return Boolean(range) && CSS.supports(importDeclaration.substring(range!.start + 1, range!.end - 1));
 }
 
 const blockedUrls = new Set<string>();
 
-document.addEventListener('securitypolicyviolation', (e) => {
+window.addEventListener('securitypolicyviolation', (e) => {
     if (e.isTrusted && e.disposition === 'enforce' && e.effectiveDirective.startsWith('style-src')) {
         blockedUrls.add(e.blockedURI);
     }
 }, true);
 
 function throwIfBlocked(url: string) {
-    const {protocol, href, hash} = new URL(url);
-    const blockedUrl = protocol.startsWith('http') ? href.slice(0, href.length - hash.length) : protocol.slice(0, -1);
+    const parsedURL = new URL(url);
+    const {protocol} = parsedURL;
+    parsedURL.username = '';
+    parsedURL.password = '';
+    const blockedUrl = protocol.startsWith('http') ? parsedURL.href.split('#')[0] : protocol.slice(0, -1);
     if (blockedUrls.has(blockedUrl)) {
         throw new Error(`Link loading blocked ${url}`);
     }
 }
 
-async function loadText(url: string) {
+const wasInjectedEarly = !document.head;
+
+function canTrustReports() {
+    return wasInjectedEarly && areListenersAlive();
+}
+
+function hasLoadedImport(sheet: CSSStyleSheet | null, url: string): boolean {
+    try {
+        return Array.from(sheet?.cssRules ?? []).some((rule) => {
+            const importedSheet = isImportRule(rule) ? rule.styleSheet : null;
+            return importedSheet && (importedSheet.href?.split('#')[0] === url.split('#')[0] || hasLoadedImport(importedSheet, url));
+        });
+    } catch (err) {
+        return false;
+    }
+}
+
+async function loadLinkText(url: string, isLoaded: boolean) {
     throwIfBlocked(url);
-    const text = await loadTextUnchecked(url);
+    if (!isLoaded && !canTrustReports() && await checkCSSLoading(url) !== 'loaded') {
+        throw new Error(`Link loading blocked ${url}`);
+    }
+    return await loadText(url, isLoaded);
+}
+
+async function loadImportText(url: string, sheet: CSSStyleSheet | null) {
+    throwIfBlocked(url);
+    const result = await checkCSSLoading(url);
+    const canLoad = result === 'loaded' || (result === 'unavailable' && canTrustReports() && hasLoadedImport(sheet, url));
+    if (!canLoad) {
+        throw new Error(`Import loading blocked ${url}`);
+    }
+    return await loadText(url, result === 'loaded');
+}
+
+async function loadText(url: string, isLoaded: boolean) {
+    throwIfBlocked(url);
+    const text = await loadTextUnchecked(url, isLoaded);
     throwIfBlocked(url);
     return text;
 }
 
-async function loadTextUnchecked(url: string) {
+async function loadTextUnchecked(url: string, isLoaded: boolean) {
     if (url.startsWith('data:')) {
         return await (await fetch(url)).text();
     }
@@ -665,9 +732,15 @@ async function loadTextUnchecked(url: string) {
         const forceCache = !chrome?.extension?.inIncognitoContext;
         text = await loadAsText(url, 'text/css', origin, forceCache);
     } else {
-        await new Promise((resolve) => setTimeout(resolve));
-        throwIfBlocked(url);
-        text = await bgFetch({url, responseType: 'text', mimeType: 'text/css', origin});
+        const request = {url, responseType: 'text', mimeType: 'text/css', origin} as const;
+        let cached: string | null = null;
+        if (!isLoaded) {
+            const cacheReading = readBgCache(request);
+            await new Promise((resolve) => setTimeout(resolve));
+            throwIfBlocked(url);
+            cached = await cacheReading;
+        }
+        text = cached ?? await bgFetch(request);
     }
     if (!__FIREFOX_MV2__ && parsedURL.origin === origin) {
         writeCSSFetchCache(url, text);
@@ -677,9 +750,13 @@ async function loadTextUnchecked(url: string) {
 
 const MAX_CSS_IMPORT_DEPTH = 32;
 
+// Browsers ignore imports placed after other rules or inside of them
+const beforeImportRegex = /^(?:\s|<!--|-->|@charset\s+"[^"]*"\s*;|@layer\s[^;{}]*;)*$/i;
+
 async function replaceCSSImports(
     cssText: string,
     basePath: string,
+    sheet: CSSStyleSheet | null,
     cache = new Map<string, string>(),
     depth = 0
 ) {
@@ -688,41 +765,34 @@ async function replaceCSSImports(
     }
 
     cssText = removeCSSComments(cssText);
-    cssText = replaceCSSFontFace(cssText);
     cssText = replaceCSSRelativeURLsWithAbsolute(cssText, basePath);
 
     const importMatches = getCSSImports(cssText);
     let prev: {text: string; offset: number} | null = null;
-    let shouldIgnoreImportsInBetween = false;
+    let shouldIgnoreImports = false;
     let diff = 0;
     for (const match of importMatches) {
         let importedCSS: string;
         const prevImportEnd = prev ? (prev.offset + prev.text.length) : 0;
-        const nextImportStart = match.offset;
-        const openBraceIndex = cssText.indexOf('{', prevImportEnd);
-        const closeBraceIndex = cssText.indexOf('}', prevImportEnd);
-        if (
-            shouldIgnoreImportsInBetween || (
-                openBraceIndex >= 0 && openBraceIndex < nextImportStart &&
-                closeBraceIndex >= 0 && closeBraceIndex < nextImportStart
-            )
-        ) {
-            shouldIgnoreImportsInBetween = true;
+        shouldIgnoreImports ||= !beforeImportRegex.test(cssText.substring(prevImportEnd + diff, match.offset + diff));
+        if (shouldIgnoreImports || match.text.endsWith('}')) {
+            shouldIgnoreImports = true;
             importedCSS = '';
         } else {
             const importURL = getCSSImportURL(match.text);
             const absoluteURL = getAbsoluteURL(basePath, importURL);
-            if (!importURL) {
+            if (!importURL || !isCSSImportSupported(match.text)) {
                 importedCSS = '';
             } else if (cache.has(absoluteURL)) {
                 importedCSS = cache.get(absoluteURL)!;
             } else {
                 try {
-                    importedCSS = await loadText(absoluteURL);
+                    importedCSS = await loadImportText(absoluteURL, sheet);
                     cache.set(absoluteURL, importedCSS);
                     importedCSS = await replaceCSSImports(
                         importedCSS,
                         getCSSBaseBath(absoluteURL),
+                        sheet,
                         cache,
                         depth + 1
                     );
@@ -741,7 +811,5 @@ async function replaceCSSImports(
         prev = match;
     }
 
-    cssText = cssText.trim();
-
-    return cssText;
+    return cssText.trim();
 }
