@@ -1,22 +1,24 @@
 import type {Theme} from '../../definitions';
 import {parseColorWithCache, rgbToHSL, hslToString} from '../../utils/color';
 import type {RGBA} from '../../utils/color';
+import {maskCSSStrings, splitCSS} from '../../utils/css-text/css-text';
 import type {ParsedGradient} from '../../utils/css-text/parse-gradient';
 import {parseGradient} from '../../utils/css-text/parse-gradient';
 import {clamp} from '../../utils/math';
 import {isCSSColorSchemePropSupported, isLayerRuleSupported} from '../../utils/platform';
 import {getMatches} from '../../utils/text';
-import {getAbsoluteURL} from '../../utils/url';
+import {canOpenFromStyle, getAbsoluteURL} from '../../utils/url';
 import {readImageDetailsCache, writeImageDetailsCache} from '../cache';
 import {logWarn, logInfo} from '../utils/log';
 
-import {getCSSURLValue, matchCSSURLs, getCSSBaseBath, getRuleMediaText, escapeCSSURLValue} from './css-rules';
+import {getCSSURLValue, matchCSSURLs, getCSSBaseBath, getRuleMediaText, escapeCSSURLValue, getFullSelector} from './css-rules';
 import type {ImageDetails} from './image';
 import {getImageDetails, getFilteredImageURL, getSolidColorImageURL, cleanImageProcessingCache, requestBlobURLCheck, isBlobURLCheckResultReady, tryConvertDataURLToBlobURL} from './image';
 import {canPropertyLoadImage, validateImages, hasSubstitution} from './image-validation';
 import {modifyBackgroundColor, modifyBorderColor, modifyForegroundColor, modifyGradientColor, modifyShadowColor, clearColorModificationCache} from './modify-colors';
 import {checkImageAllowed, isImageBlocked} from './network';
-import {getSheetScope} from './style-scope';
+import {getRuleRoots, getRuleSource} from './style-scope';
+import type {StyleSource} from './style-scope';
 import type {CSSVariableModifier, VariablesStore} from './variables';
 
 
@@ -108,10 +110,8 @@ export function getModifiableCSSDeclaration(
             modifier = getColorModifier(property, value, rule);
         }
     } else if (property === 'background-image' || property === 'list-style-image') {
-        const selectorText = rule.selectorText;
-        const media = getRuleMediaText(rule);
-        const pushFilter = selectorText
-            ? (type: FilterType) => pushFilterSelector(selectorText, type, media)
+        const pushFilter = rule.selectorText
+            ? (type: FilterType) => pushFilterSelector(rule, type)
             : null;
         modifier = getBgImageModifier(value, rule, ignoreImageSelectors, isCancelled, pushFilter);
     } else if (property.includes('shadow')) {
@@ -282,15 +282,18 @@ export function createFallbackFactory(fn: (colors: typeof colorModifiers) => Fal
 
 export type FilterType = 'invert' | 'dim' | 'none';
 
-let addFilterSelector: ((selector: string, type: FilterType, media: string) => void) | null = null;
+type FilterSelectorHandler = (source: StyleSource, selector: string, type: FilterType, media: string) => void;
 
-export function setFilterSelectorHandler(fn: (selector: string, type: FilterType, media: string) => void): void {
+let addFilterSelector: FilterSelectorHandler | null = null;
+
+export function setFilterSelectorHandler(fn: FilterSelectorHandler): void {
     addFilterSelector = fn;
 }
 
-export function pushFilterSelector(selector: string, type: FilterType, media = ''): void {
-    if (selector && addFilterSelector) {
-        addFilterSelector(selector, type, media);
+function pushFilterSelector(rule: CSSStyleRule, type: FilterType): void {
+    const source = getRuleSource(rule);
+    if (source && addFilterSelector) {
+        addFilterSelector(source, rule.selectorText, type, getRuleMediaText(rule));
     }
 }
 
@@ -385,17 +388,43 @@ interface BgImageMatches {
     hasComma?: boolean;
 }
 
-const imageSelectorQueue = new Map<string, Array<() => void>>();
+interface ImageSelectorAwaiter {
+    rule: CSSStyleRule;
+    resolve: () => void;
+}
+
+const imageSelectorQueue = new Map<string, ImageSelectorAwaiter[]>();
 const imageSelectorNodeQueue = new Set<Element>();
 let imageSelectorQueueFrameId: number | null = null;
 let classObserver: MutationObserver | null = null;
 
+function hasMatchingElement(node: Element | Document | ShadowRoot, selector: string): boolean {
+    try {
+        return Boolean(node.querySelector(selector)) || (node instanceof Element && node.matches(selector));
+    } catch (err) {
+        logWarn(`Unable to check selector ${selector}`, err);
+        return false;
+    }
+}
+
 export function checkImageSelectors(node: Element | Document | ShadowRoot): void {
-    for (const [selector, callbacks] of imageSelectorQueue) {
-        if (node.querySelector(selector) || (node instanceof Element && node.matches(selector))) {
-            imageSelectorQueue.delete(selector);
-            callbacks.forEach((cb) => cb());
+    const root = node.getRootNode() as Document | ShadowRoot;
+    for (const [selector, awaiters] of imageSelectorQueue) {
+        if (!hasMatchingElement(node, selector)) {
+            continue;
         }
+        const matching: ImageSelectorAwaiter[] = [];
+        const remaining: ImageSelectorAwaiter[] = [];
+        awaiters.forEach((awaiter) => {
+            const isSameScope = getRuleRoots(awaiter.rule).has(root);
+            (isSameScope ? matching : remaining).push(awaiter);
+        });
+        if (remaining.length > 0) {
+            imageSelectorQueue.set(selector, remaining);
+        } else {
+            imageSelectorQueue.delete(selector);
+        }
+        matching.forEach(({resolve}) => resolve());
     }
     if (imageSelectorQueue.size === 0) {
         classObserver?.disconnect();
@@ -430,18 +459,26 @@ function getRuleAbsoluteUrl(url: string, rule: CSSStyleRule): string {
     return getAbsoluteURL(baseURL, url);
 }
 
+function canRuleOpenURL(rule: CSSStyleRule, url: string): boolean {
+    return canOpenFromStyle(url, rule.parentStyleSheet?.href || location.href);
+}
+
 async function waitForMatchingElement(rule: CSSStyleRule): Promise<void> {
-    const {parentStyleSheet} = rule;
-    const scope = (parentStyleSheet && getSheetScope(parentStyleSheet)) ?? document;
-    const selector = rule.selectorText?.replaceAll('::before', '').replaceAll('::after', '');
-    if (!selector || scope.querySelector(selector)) {
+    const selector = getFullSelector(rule)?.replaceAll('::before', '').replaceAll('::after', '');
+    if (!selector) {
         return;
     }
+    for (const root of getRuleRoots(rule)) {
+        if (hasMatchingElement(root, selector)) {
+            return;
+        }
+    }
     await new Promise<void>((resolve) => {
+        const awaiter = {rule, resolve};
         if (imageSelectorQueue.has(selector)) {
-            imageSelectorQueue.get(selector)!.push(resolve);
+            imageSelectorQueue.get(selector)!.push(awaiter);
         } else {
-            imageSelectorQueue.set(selector, [resolve]);
+            imageSelectorQueue.set(selector, [awaiter]);
         }
     });
 }
@@ -462,6 +499,9 @@ export function guardImageDeclaration(
         value,
         (url) => getRuleAbsoluteUrl(url, rule),
         async (url) => {
+            if (!canRuleOpenURL(rule, url)) {
+                return false;
+            }
             await waitForMatchingElement(rule);
             return await checkImageAllowed(url);
         },
@@ -499,21 +539,22 @@ export function getBgImageModifier(
         const getGradientModifier = (gradient: ParsedGradient) => {
             const {typeGradient, match, hasComma} = gradient;
 
-            const partsRegex = /([^\(\),]+(\([^\(\)]*(\([^\(\)]*\)*[^\(\)]*)?\))?([^\(\), ]|( (?!calc)))*),?/g;
             const colorStopRegex = /^(from|color-stop|to)\(([^\(\)]*?,\s*)?(.*?)\)$/;
 
-            const parts = getMatches(partsRegex, match, 1).map((part) => {
-                part = part.trim();
+            const parts = splitCSS(match, ',').map((part) => {
+                if (maskCSSStrings(part) !== part) {
+                    return () => part;
+                }
 
                 let rgb = parseColorWithCache(part);
                 if (rgb) {
                     return (theme: Theme) => modifyGradientColor(rgb!, theme);
                 }
 
-                const space = part.lastIndexOf(' ');
-                rgb = parseColorWithCache(part.substring(0, space));
+                const [color] = splitCSS(part, ' ');
+                rgb = parseColorWithCache(color);
                 if (rgb) {
-                    return (theme: Theme) => `${modifyGradientColor(rgb!, theme)} ${part.substring(space + 1)}`;
+                    return (theme: Theme) => `${modifyGradientColor(rgb!, theme)}${part.substring(color.length)}`;
                 }
 
                 const colorStopMatch = part.match(colorStopRegex);
@@ -545,6 +586,10 @@ export function getBgImageModifier(
             return async (theme: Theme): Promise<string | null> => {
                 if (isURLEmpty) {
                     return "url('')";
+                }
+
+                if (!canRuleOpenURL(rule, url)) {
+                    return 'none';
                 }
 
                 await waitForMatchingElement(rule);
@@ -632,7 +677,8 @@ export function getBgImageModifier(
             } else if (isLight && !isTransparent && theme.mode === 1) {
                 if (solidColor) {
                     logInfo(`Replacing image with a solid color ${logSrc}`);
-                    const darkColor = modifyBackgroundColor(solidColor, theme, false);
+                    const sourceColor = canFilterImage(imageDetails.src) ? solidColor : {r: 255, g: 255, b: 255, a: 1};
+                    const darkColor = modifyBackgroundColor(sourceColor, theme, false);
                     const solid = getSolidColorImageURL(imageDetails, darkColor);
                     result = `url("${solid}")`;
                 } else if (canFilterImage(imageDetails.src)) {
@@ -719,7 +765,7 @@ export function getBgImageModifier(
 export function getShadowModifierWithInfo(value: string): CSSValueModifierWithInfo | null {
     try {
         let index = 0;
-        const colorMatches = getMatches(/(^|\s)(?!calc)([a-z]+\(.+?\)|#[0-9a-f]+|[a-z]+)(.*?(inset|outset)?($|,))/ig, value, 2);
+        const colorMatches = getMatches(/(^|\s)(?!calc)([a-z]+\(.+?\)|#[0-9a-f]+|[a-z]+)(.*?(inset|outset)?($|,))/igs, value, 2);
         let notParsed = 0;
         const modifiers = colorMatches.map((match, i) => {
             const prefixIndex = index;
