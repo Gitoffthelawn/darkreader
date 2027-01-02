@@ -10,32 +10,37 @@ import {generateUID} from '../../utils/uid';
 import {parsedURLCache} from '../../utils/url';
 import {setDocumentVisibilityListener, documentIsVisible, removeDocumentVisibilityListener} from '../../utils/visibility';
 import {removeNode, watchForNodePosition, iterateShadowHosts, isDOMReady, removeDOMReadyListener, cleanReadyStateCompleteListeners, addDOMReadyListener, setIsDOMReady} from '../utils/dom';
+import {calculateLayout} from '../utils/layout';
 import {logInfo, logWarn} from '../utils/log';
 
 import type {AdoptedStyleSheetManager} from './adopted-style-manger';
-import {createAdoptedStyleSheetOverride, canHaveAdoptedStyleSheets} from './adopted-style-manger';
+import {createAdoptedStyleSheetOverride, canHaveAdoptedStyleSheets, getAdoptedSheets} from './adopted-style-manger';
 import {combineFixes, findRelevantFix} from './fixes';
 import {getStyleInjectionMode, injectStyleAway, removeStyleContainer} from './injection';
 import {overrideInlineStyle, getInlineImageRules, getInlineOverrideStyle, watchForInlineStyles, stopWatchingForInlineStyles, INLINE_STYLE_SELECTOR} from './inline-style';
 import {changeMetaThemeColorWhenAvailable, restoreMetaThemeColor} from './meta-theme-color';
 import {modifyBackgroundColor, modifyBorderColor, modifyForegroundColor} from './modify-colors';
 import {getModifiedUserAgentStyle, getModifiedFallbackStyle, cleanModificationCache, getSelectionColor, setFilterSelectorHandler} from './modify-css';
+import {addPageFontStyle} from './network';
+import {getPageImageRules, removePageImages} from './override-images';
 import {clearColorPalette, getColorPalette, registerVariablesSheet, releaseVariablesSheet} from './palette';
-import {mediaFilterSelectors, cleanFilterSelectors, addFilterSelector} from './selectors';
+import {cleanFilterSelectors, addFilterSelector, getFilterSelectors, removeUnexpectedFilterRules} from './selectors';
 import type {FilterSelectorsCollection} from './selectors';
 import type {StyleElement, StyleManager} from './style-manager';
 import {manageStyle, getManageableStyles, cleanLoadingLinks, setIgnoredCSSURLs} from './style-manager';
 import {injectProxy} from './stylesheet-proxy';
+import type {StyleSource} from './style-scope';
 import {variablesStore} from './variables';
 import {watchForStyleChanges, stopWatchingForStyleChanges} from './watch';
 
 export {createFallbackFactory} from './modify-css';
 
-import {createExtendedStaticStyleInjector, removeExtendedFallback, removeExtendedStaticOverrides, reuseStaticStyleOverrides, updateExtendedStaticStyle} from '@plus/dynamic/inject';
+import {createExtendedStaticStyleInjector, removeExtendedFallback, removeExtendedStaticOverrides, reuseStaticStyleOverrides, updateExtendedInversionStyle, updateExtendedStaticStyle} from '@plus/dynamic/inject';
 
 declare const __TEST__: boolean;
 declare const __CHROMIUM_MV3__: boolean;
 declare const __FIREFOX_MV2__: boolean;
+declare const __THUNDERBIRD__: boolean;
 declare const __PLUS__: boolean;
 const INSTANCE_ID = generateUID();
 const styleManagers = new Map<StyleElement, StyleManager>();
@@ -48,8 +53,17 @@ let ignoredInlineSelectors: string[] = [];
 
 let staticStyleMap = new WeakMap<ParentNode, Map<string, HTMLStyleElement>>();
 
+function findStyle(className: string, root: ParentNode): HTMLStyleElement | null {
+    for (const element of root.querySelectorAll(`.darkreader.${className}`)) {
+        if (element instanceof HTMLStyleElement) {
+            return element;
+        }
+    }
+    return null;
+}
+
 function createOrUpdateStyle(className: string, root: ParentNode = document.head || document): HTMLStyleElement {
-    let element: HTMLStyleElement | null = root.querySelector(`.${className}`);
+    let element = findStyle(className, root);
     if (!staticStyleMap.has(root)) {
         staticStyleMap.set(root, new Map());
     }
@@ -65,19 +79,6 @@ function createOrUpdateStyle(className: string, root: ParentNode = document.head
         element.media = 'screen';
         element.textContent = '';
         classMap.set(className, element);
-    }
-    return element;
-}
-
-/**
- * Note: This function is used only with MV2.
- */
-function createOrUpdateScript(className: string, root: ParentNode = document.head || document): HTMLScriptElement {
-    let element: HTMLScriptElement | null = root.querySelector(`.${className}`);
-    if (!element) {
-        element = document.createElement('script');
-        element.classList.add('darkreader');
-        element.classList.add(className);
     }
     return element;
 }
@@ -144,36 +145,62 @@ function createStaticStyleInjector() {
 
 let staticStyleInjector: StaticStyleInjector | null;
 
-const scheduleInversionStyleUpdate = throttle(() => {
+function updateInversionStyle(root: Document | ShadowRoot) {
+    const cssText = getInversionStyleValue(root);
     if (__PLUS__) {
-        const cssText = getInversionStyleValue();
-        updateExtendedStaticStyle('invert', cssText);
+        updateExtendedInversionStyle(root, cssText);
         return;
     }
 
-    const invertStyle = document.head?.querySelector<HTMLStyleElement>('.darkreader--invert');
-    if (invertStyle) {
-        invertStyle.textContent = getInversionStyleValue();
+    const parent = root instanceof Document ? root.head : root;
+    const invertStyle = parent && findStyle('darkreader--invert', parent);
+    if (invertStyle && invertStyle.textContent !== cssText) {
+        invertStyle.textContent = cssText;
     }
-    shadowRootsWithOverrides.forEach((root) => {
-        const shadowInvertStyle = root.querySelector<HTMLStyleElement>('.darkreader--invert');
-        if (shadowInvertStyle) {
-            shadowInvertStyle.textContent = getInversionStyleValue();
-        }
-    });
+}
+
+const scheduleInversionStyleUpdate = throttle(() => {
+    updateInversionStyle(document);
+    shadowRootsWithOverrides.forEach((root) => updateInversionStyle(root));
 });
 
-setFilterSelectorHandler((selector, type, media) => {
-    const changed = addFilterSelector(selector, type, media);
+setFilterSelectorHandler((source, selector, type, media) => {
+    const changed = addFilterSelector(source, selector, type, media);
     if (changed) {
         scheduleInversionStyleUpdate();
     }
 });
 
-function getInversionStyleValue(): string {
+variablesStore.setOnVarFilterChange(() => scheduleInversionStyleUpdate());
+
+function getStyleSources(root: Document | ShadowRoot): StyleSource[] {
+    return canHaveAdoptedStyleSheets(root) ? [root, ...toArray(getAdoptedSheets(root))] : [root];
+}
+
+function getStyleScopes(root: Document | ShadowRoot): StyleSource[][] {
+    const scopes: StyleSource[][] = [];
+    let node: Node | null = root;
+    while (node instanceof ShadowRoot) {
+        scopes.push(getStyleSources(node));
+        node = node.host.getRootNode();
+    }
+    if (node instanceof Document) {
+        scopes.push(getStyleSources(node));
+    }
+    return scopes;
+}
+
+const isPageContentWrapped = __FIREFOX_MV2__ || __THUNDERBIRD__;
+
+function getInversionStyleValue(root: Document | ShadowRoot): string {
     if (!theme) {
         return '';
     }
+
+    const mediaFilterSelectors = getFilterSelectors(
+        getStyleSources(root),
+        variablesStore.getVarFilterSelectors(() => getStyleScopes(root)),
+    );
 
     const rules: string[] = [];
 
@@ -274,30 +301,51 @@ function getInversionStyleValue(): string {
         }
     });
 
-    return rules.join('\n');
+    const cssText = rules.join('\n');
+    return isPageContentWrapped ? removeUnexpectedFilterRules(cssText) : cssText;
 }
 
-function createInlineImageStyle() {
-    const inlineStyle = document.querySelector('.darkreader--inline');
-    if (!inlineStyle?.parentNode) {
+function createImageStyle(id: string, prevStyle: Element | null, rules: string[]) {
+    const parent = prevStyle?.parentNode;
+    if (!parent) {
         return;
     }
-    document.querySelector('.darkreader--inline-image')?.remove();
+    parent.querySelector(`.darkreader--${id}`)?.remove();
+    if (rules.length === 0) {
+        return;
+    }
     const style = document.createElement('style');
     style.classList.add('darkreader');
-    style.classList.add('darkreader--inline-image');
+    style.classList.add(`darkreader--${id}`);
     style.media = 'screen';
     const insertRules = () => {
         const {sheet} = style;
         if (sheet && sheet.cssRules.length === 0) {
-            getInlineImageRules().forEach((rule) => sheet.insertRule(rule));
+            rules.forEach((rule) => {
+                try {
+                    sheet.insertRule(rule, sheet.cssRules.length);
+                } catch (err) {
+                    logWarn(err);
+                }
+            });
         }
     };
-    inlineStyle.parentNode.insertBefore(style, inlineStyle.nextSibling);
+    parent.insertBefore(style, prevStyle.nextSibling);
     insertRules();
-    if (getStyleInjectionMode() === 'next') {
-        setupNodePositionWatcher(style, 'inline-image', insertRules);
+    if (parent === document.head && getStyleInjectionMode() === 'next') {
+        setupNodePositionWatcher(style, id, insertRules);
     }
+}
+
+const shouldGuardOverrideImages = __FIREFOX_MV2__ || __THUNDERBIRD__;
+
+function getOverrideCSS() {
+    const cssText = fixes?.css ? replaceCSSTemplates(fixes.css) : '';
+    const imageRules = shouldGuardOverrideImages ? getPageImageRules(cssText) : [];
+    return {
+        cssText: shouldGuardOverrideImages ? removePageImages(cssText) : cssText,
+        imageRules,
+    };
 }
 
 function createStaticStyleOverrides() {
@@ -318,10 +366,10 @@ function createStaticStyleOverrides() {
     staticStyleInjector.inject('fallback', getModifiedFallbackStyle(theme!, {strict: true}), 'beginning');
     staticStyleInjector.inject('user-agent', getModifiedUserAgentStyle(theme!, isIFrame!, theme!.styleSystemControls), 'beginning');
     staticStyleInjector.inject('text', theme!.useFont || theme!.textStroke > 0 ? createTextStyle(theme!) : '', 'beginning');
-    staticStyleInjector.inject('invert', getInversionStyleValue(), 'beginning');
+    staticStyleInjector.inject('invert', getInversionStyleValue(document), 'beginning');
     staticStyleInjector.inject('inline', getInlineOverrideStyle(), 'beginning');
-    if (__FIREFOX_MV2__) {
-        createInlineImageStyle();
+    if (shouldGuardOverrideImages) {
+        createImageStyle('inline-image', document.querySelector('.darkreader--inline'), getInlineImageRules());
     }
 
     const selectionColors = theme?.selectionColor ? getSelectionColor(theme) : null;
@@ -346,13 +394,19 @@ function createStaticStyleOverrides() {
         // Notify the dedicated injector of the data.
         document.dispatchEvent(new CustomEvent('__darkreader__stylesheetProxy__arg', {detail: {enableStyleSheetsProxy, enableCustomElementRegistryProxy}}));
     } else {
-        const proxyScript = createOrUpdateScript('darkreader--proxy');
+        const proxyScript = document.createElement('script');
+        proxyScript.classList.add('darkreader');
+        proxyScript.classList.add('darkreader--proxy');
         proxyScript.append(`(${injectProxy})(${enableStyleSheetsProxy}, ${enableCustomElementRegistryProxy})`);
         document.head.insertBefore(proxyScript, document.head.querySelector('.darkreader')?.nextSibling ?? document.head.firstElementChild);
         proxyScript.remove();
     }
 
-    staticStyleInjector.inject('override', fixes && fixes.css ? replaceCSSTemplates(fixes.css) : '', 'ending');
+    const {cssText, imageRules} = getOverrideCSS();
+    staticStyleInjector.inject('override', cssText, 'ending');
+    if (shouldGuardOverrideImages) {
+        createImageStyle('override-image', document.querySelector('.darkreader--override'), imageRules);
+    }
 }
 
 const shadowRootsWithOverrides = new Set<ShadowRoot>();
@@ -362,11 +416,15 @@ function createShadowStaticStyleOverridesInner(root: ShadowRoot) {
     inlineStyle.textContent = getInlineOverrideStyle();
     root.insertBefore(inlineStyle, root.firstChild);
     const overrideStyle = createOrUpdateStyle('darkreader--override', root);
-    overrideStyle.textContent = fixes && fixes.css ? replaceCSSTemplates(fixes.css) : '';
+    const {cssText, imageRules} = getOverrideCSS();
+    overrideStyle.textContent = cssText;
     root.insertBefore(overrideStyle, inlineStyle.nextSibling);
+    if (shouldGuardOverrideImages) {
+        createImageStyle('override-image', overrideStyle, imageRules);
+    }
 
     const invertStyle = createOrUpdateStyle('darkreader--invert', root);
-    invertStyle.textContent = getInversionStyleValue();
+    invertStyle.textContent = getInversionStyleValue(root);
     root.insertBefore(invertStyle, overrideStyle.nextSibling);
     shadowRootsWithOverrides.add(root);
 }
@@ -394,6 +452,8 @@ function delayedCreateShadowStaticStyleOverrides(root: ShadowRoot): void {
 function createShadowStaticStyleOverrides(root: ShadowRoot) {
     if (__PLUS__) {
         reuseStaticStyleOverrides(root);
+        updateInversionStyle(root);
+        shadowRootsWithOverrides.add(root);
         return;
     }
 
@@ -581,6 +641,7 @@ function handleAdoptedStyleSheets(node: ShadowRoot | Document) {
             });
             variablesStore.matchVariablesAndDependents();
             newManger.render(theme!, ignoredImageAnalysisSelectors);
+            updateInversionStyle(node);
         });
     }
 }
@@ -758,6 +819,9 @@ function createPDFOverlay(parent: ParentNode) {
     if (isEdge) {
         const updateOffset = () => {
             const FULLSCREEN_GAP = 10;
+            if (!calculateLayout()) {
+                return;
+            }
             const isFullscreen = screen.height - window.innerHeight < FULLSCREEN_GAP;
             overlay.style.top = isFullscreen ? '0px' : '41px';
         };
@@ -962,26 +1026,27 @@ function setupDocumentPiPFontFix(): void {
     }
     pipListenerRegistered = true;
 
-    function collectFontSheetCSS(): string {
-        const fontSheetRules: string[] = [];
+    function collectFontRules(): string[] {
+        const fontRules: string[] = [];
         for (const sheet of document.styleSheets) {
             try {
-                const rules = Array.from(sheet.cssRules);
-                if (rules.some((rule) => rule instanceof CSSFontFaceRule)) {
-                    rules.forEach((rule) => fontSheetRules.push(rule.cssText));
+                for (const rule of sheet.cssRules) {
+                    if (rule instanceof CSSFontFaceRule) {
+                        fontRules.push(rule.cssText);
+                    }
                 }
             } catch (e) {
                 // Cross-origin sheets may throw
             }
         }
-        return fontSheetRules.join('\n');
+        return fontRules;
     }
 
     function getPipDoc(): Document | null {
         return (docPiP.window?.document as Document) ?? null;
     }
 
-    function injectFontCSS(fontCSS: string): void {
+    function injectFontRules(fontRules: string[]): void {
         const pipDoc = getPipDoc();
         if (!pipDoc || pipDoc.querySelector('.darkreader--font-fix')) {
             return;
@@ -989,8 +1054,7 @@ function setupDocumentPiPFontFix(): void {
         const style = pipDoc.createElement('style');
         style.classList.add('darkreader');
         style.classList.add('darkreader--font-fix');
-        style.textContent = fontCSS;
-        (pipDoc.head || pipDoc.documentElement).appendChild(style);
+        addPageFontStyle(style, fontRules);
     }
 
     function removeFontCSS(): void {
@@ -1002,11 +1066,11 @@ function setupDocumentPiPFontFix(): void {
         if (!pipDoc || pipDoc.querySelector('meta[name="darkreader-lock"]')) {
             return;
         }
-        const fontCSS = collectFontSheetCSS();
-        if (!fontCSS) {
+        const fontRules = collectFontRules();
+        if (fontRules.length === 0) {
             return;
         }
-        injectFontCSS(fontCSS);
+        injectFontRules(fontRules);
         const observer = new MutationObserver(() => {
             if (pipDoc.querySelector('meta[name="darkreader-lock"]')) {
                 observer.disconnect();
@@ -1014,7 +1078,7 @@ function setupDocumentPiPFontFix(): void {
                 removeFontCSS();
                 return;
             }
-            injectFontCSS(fontCSS);
+            injectFontRules(fontRules);
         });
         observer.observe(pipDoc, {childList: true, subtree: true});
         cleaners.push(() => observer.disconnect());
@@ -1052,8 +1116,13 @@ export function removeDynamicTheme(): void {
         removeProxy();
     }
     shadowRootsWithOverrides.forEach((root) => {
-        removeNode(root.querySelector('.darkreader--inline'));
-        removeNode(root.querySelector('.darkreader--override'));
+        const selector = [
+            '.darkreader--inline',
+            '.darkreader--override',
+            '.darkreader--override-image',
+            '.darkreader--invert',
+        ].join(', ');
+        forEach(root.querySelectorAll(selector), removeNode);
     });
     shadowRootsWithOverrides.clear();
     forEach(styleManagers.keys(), (el) => removeManager(el));
