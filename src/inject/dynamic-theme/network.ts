@@ -119,7 +119,7 @@ export function isImageBlocked(url: string): boolean {
     if (url.startsWith('data:')) {
         return false;
     }
-    return blockedImages.has(getReportedURL(url)) || (__FIREFOX_MV2__ && shouldBlockImage(url));
+    return blockedImages.has(getReportedURL(url)) || ((__FIREFOX_MV2__ || __THUNDERBIRD__) && shouldBlockImage(url));
 }
 
 let checkChannel: HTMLElement | null = null;
@@ -139,12 +139,24 @@ function getCheckChannel(): HTMLElement | null {
     return checkChannel;
 }
 
-if (__CHROMIUM_MV3__) {
+if (__CHROMIUM_MV2__ || __CHROMIUM_MV3__) {
     getCheckChannel();
 }
 
 function requestPageLoad(element: HTMLImageElement | HTMLLinkElement): void {
     getCheckChannel()?.dispatchEvent(new MouseEvent('__darkreader__loadCheckRequest', {relatedTarget: element}));
+}
+
+export function addPageFontStyle(style: HTMLStyleElement, rules: string[]): void {
+    if (__CHROMIUM_MV2__ || __CHROMIUM_MV3__) {
+        style.dataset.css = rules.join('\n');
+        getCheckChannel()?.dispatchEvent(new MouseEvent('__darkreader__loadCheckRequest', {relatedTarget: style}));
+        style.removeAttribute('data-css');
+        return;
+    }
+    const {head, documentElement} = style.ownerDocument;
+    (head || documentElement).append(style);
+    rules.forEach((rule) => style.sheet?.insertRule(rule));
 }
 
 async function canPageLoadImage(url: string): Promise<boolean> {
@@ -170,7 +182,13 @@ async function canLoadImage(url: string): Promise<boolean> {
     if (__CHROMIUM_MV2__ || __CHROMIUM_MV3__) {
         return await canPageLoadImage(url);
     }
-    return true;
+    if (__TEST__) {
+        return true;
+    }
+    const image = new Image();
+    return await waitForElementLoad(image, () => {
+        image.src = url;
+    });
 }
 
 const allowedImageChecks = new Map<string, Promise<boolean>>();
@@ -273,12 +291,20 @@ export function checkCSSLoading(url: string): Promise<CSSCheckResult> {
     return check;
 }
 
+function hasServiceWorker(): boolean {
+    try {
+        return Boolean(navigator.serviceWorker?.controller);
+    } catch (err) {
+        return true;
+    }
+}
+
 function sendFetchMessage(request: FetchRequest, originLoadable: boolean): Promise<string> {
     return new Promise<string>((resolve, reject) => {
         const id = generateUID();
         resolvers.set(id, resolve);
         rejectors.set(id, reject);
-        const data = {...request, originLoadable};
+        const data = {...request, originLoadable, hasServiceWorker: hasServiceWorker()};
         chrome.runtime.sendMessage<MessageCStoBG>({type: MessageTypeCStoBG.FETCH, data, id});
     });
 }
@@ -296,7 +322,7 @@ export async function readBgCache(request: FetchRequest): Promise<string | null>
 
 async function fetchContent(request: FetchRequest): Promise<string> {
     const {url, responseType, mimeType} = request;
-    const page = __FIREFOX_MV2__ ? content : window;
+    const page = (__FIREFOX_MV2__ || __THUNDERBIRD__) ? content : window;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REACH_TIMEOUT);
     try {
@@ -339,7 +365,8 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
     if (shouldIgnoreCors(parsedURL)) {
         throw new Error('Cross-origin limit reached');
     }
-    if (isImage && !(await (__FIREFOX_MV2__ ? checkImageAllowed(request.url) : canLoadImage(request.url)))) {
+    const canPageLoad = (__CHROMIUM_MV2__ || __CHROMIUM_MV3__) ? canLoadImage : checkImageAllowed;
+    if (isImage && !(await canPageLoad(request.url))) {
         await new Promise((resolve) => setTimeout(resolve));
         countImageFailure(request);
         throw new Error(`Image loading blocked ${request.url}`);
@@ -351,13 +378,6 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
             throw new Error(`Too many failed requests for ${request.origin}`);
         }
         if (!originLoadable) {
-            const hasServiceWorker = () => {
-                try {
-                    return Boolean(navigator.serviceWorker?.controller);
-                } catch (err) {
-                    return true;
-                }
-            };
             if (hasServiceWorker()) {
                 return await fetchContent(request);
             }
@@ -371,9 +391,9 @@ export async function bgFetch(request: FetchRequest): Promise<string> {
         }
         try {
             if (request.responseType === 'data-url') {
-                return await loadAsDataURL(request.url, request.mimeType, request.origin, forceCache, originLoadable);
+                return await loadAsDataURL(request.url, request.mimeType, request.origin, forceCache, originLoadable, undefined, hasServiceWorker());
             }
-            return await loadAsText(request.url, request.mimeType, request.origin, forceCache, originLoadable);
+            return await loadAsText(request.url, request.mimeType, request.origin, forceCache, originLoadable, undefined, undefined, hasServiceWorker());
         } catch (err) {
             countRequestFailure(request.origin, forceCache);
             throw err;
