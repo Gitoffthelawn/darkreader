@@ -2,7 +2,7 @@ import {forEach} from '../../utils/array';
 import {createCSSMatcher, createCSSReplacer, cssStringRegex, cssURLKeyword, getCSSAtRuleRange, maskCSSStrings, removeCSSComments, unescapeCSS} from '../../utils/css-text/css-text';
 import {isContainerRuleSupported, isLayerRuleSupported, isSafari} from '../../utils/platform';
 import {escapeRegExpSpecialChars} from '../../utils/text';
-import {parseURL, getAbsoluteURL} from '../../utils/url';
+import {canOpenFromStyle, parseURL, getAbsoluteURL} from '../../utils/url';
 import {logInfo, logWarn} from '../utils/log';
 
 export function iterateCSSRules(
@@ -48,6 +48,21 @@ export function iterateCSSRules(
             logWarn(`CSSRule type not supported`, rule);
         }
     });
+}
+
+const replaceNestingSelectors = createCSSReplacer(/&/g);
+
+export function getFullSelector(rule: CSSStyleRule): string {
+    const {selectorText} = rule;
+    let parent = rule.parentRule;
+    while (parent && !isStyleRule(parent)) {
+        parent = parent.parentRule;
+    }
+    if (!selectorText || !parent) {
+        return selectorText;
+    }
+    const parentSelector = `:is(${getFullSelector(parent as CSSStyleRule)})`;
+    return replaceNestingSelectors(selectorText, () => parentSelector);
 }
 
 export const ignoredMedia = [
@@ -237,11 +252,14 @@ export function getCSSURLs(cssText: string): string[] {
 
 const replaceCSSUrls = createCSSReplacer(cssURLRegex);
 
-export function replaceCSSRelativeURLsWithAbsolute($css: string, cssBasePath: string): string {
+export function replaceCSSRelativeURLsWithAbsolute($css: string, cssBasePath: string, styleURL = cssBasePath): string {
     return replaceCSSUrls($css, (match) => {
         try {
             const url = getCSSURLValue(match);
             const absoluteURL = getAbsoluteURL(cssBasePath, url);
+            if (!canOpenFromStyle(absoluteURL, styleURL)) {
+                return "url('')";
+            }
             return `url('${escapeCSSURLValue(absoluteURL)}')`;
         } catch (err) {
             logWarn('Not able to replace relative URL with Absolute URL, skipping');
