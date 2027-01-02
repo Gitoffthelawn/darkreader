@@ -4,7 +4,7 @@ import {cssStringRegex, maskCSSStrings, removeCSSComments} from '../../utils/css
 import {loadAsText} from '../../utils/network';
 import {isShadowDomSupported, isSafari, isFirefox} from '../../utils/platform';
 import {getParenthesesRange} from '../../utils/text';
-import {getAbsoluteURL, isRelativeHrefOnAbsolutePath} from '../../utils/url';
+import {canOpenFromStyle, getAbsoluteURL, isRelativeHrefOnAbsolutePath} from '../../utils/url';
 import {readCSSFetchCache, writeCSSFetchCache} from '../cache';
 import {watchForNodePosition, removeNode, iterateShadowHosts, addReadyStateCompleteListener, areListenersAlive} from '../utils/dom';
 import {logInfo, logWarn} from '../utils/log';
@@ -12,6 +12,7 @@ import {logInfo, logWarn} from '../utils/log';
 import {replaceCSSRelativeURLsWithAbsolute, getCSSURLValue, getCSSImports, getCSSURLs, getCSSBaseBath, ignoredMedia, isImportRule} from './css-rules';
 import {getStyleInjectionMode, injectStyleAway} from './injection';
 import {bgFetch, checkCSSLoading, readBgCache} from './network';
+import {defineCopiedSheetOwner} from './style-scope';
 import {createStyleSheetModifier} from './stylesheet-modifier';
 import {createSheetWatcher} from './watch/sheet-changes';
 
@@ -19,6 +20,7 @@ import {prepareExtendedOverrideSheet, removeExtendedOverrideSheet} from '@plus/d
 
 declare const __FIREFOX_MV2__: boolean;
 declare const __PLUS__: boolean;
+declare const __THUNDERBIRD__: boolean;
 
 declare global {
     interface Document {
@@ -139,13 +141,17 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
 
     let syncStyle: HTMLStyleElement | SVGStyleElement | null = null;
 
+    let outdatedStyle: Element | null = null;
+
     if (inMode === 'next') {
-        const prevStyles: HTMLStyleElement[] = [];
         let next: Element | null = element;
         while ((next = next.nextElementSibling) && next.matches('.darkreader')) {
-            prevStyles.push(next as HTMLStyleElement);
+            const isStyle = next instanceof HTMLStyleElement || next instanceof SVGStyleElement;
+            if (isStyle && next.matches('.darkreader--sync') && !syncStyleSet.has(next as HTMLStyleElement)) {
+                outdatedStyle = next;
+                break;
+            }
         }
-        syncStyle = prevStyles.find((el) => el.matches('.darkreader--sync') && !syncStyleSet.has(el)) || null;
     }
 
     let syncStylePositionWatcher: ReturnType<typeof watchForNodePosition> | null = null;
@@ -155,7 +161,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
     const isAsyncCancelled = () => cancelAsyncOperations;
 
     const sheetModifier = createStyleSheetModifier();
-    let isSyncStylePrivileged = Boolean(syncStyle);
+    let isSyncStylePrivileged = false;
 
     const observer = new MutationObserver((mutations) => {
         if (mutations.some((m) => m.type === 'characterData') && containsCSSImport()) {
@@ -368,11 +374,12 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
     }
 
     async function createOrUpdateCORSCopy(cssText: string, cssBasePath: string) {
+        const styleURL = element instanceof HTMLLinkElement ? (element.sheet?.href || element.href) : location.href;
         if (cssText) {
             // Sometimes cross-origin stylesheets are protected from direct access
             // so need to load CSS text and insert it into style element
             try {
-                const fullCSSText = await replaceCSSImports(cssText, cssBasePath, element.sheet);
+                const fullCSSText = await replaceCSSImports(cssText, cssBasePath, styleURL, element.sheet);
                 if (corsCopies.has(element)) {
                     if ((corsCopiesTextLengths.get(element) ?? 0) < fullCSSText.length) {
                         corsCopies.get(element)!.replaceSync(fullCSSText);
@@ -382,6 +389,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
                     const corsCopy = new CSSStyleSheet();
                     corsCopy.replaceSync(fullCSSText);
                     corsCopies.set(element, corsCopy);
+                    defineCopiedSheetOwner(corsCopy, element);
                 }
             } catch (err) {
                 logWarn(err);
@@ -449,6 +457,8 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
             if (!syncStyle) {
                 createSyncStyle();
                 isSyncStylePrivileged = false;
+                removeNode(outdatedStyle);
+                outdatedStyle = null;
             }
 
             syncStylePositionWatcher && syncStylePositionWatcher.stop();
@@ -547,6 +557,7 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
         pause();
         corsCopies.delete(element);
         removeNode(syncStyle);
+        removeNode(outdatedStyle);
         loadingEnd();
         if (rejectorsForLoadingLinks.has(loadingLinkId)) {
             const reject = rejectorsForLoadingLinks.get(loadingLinkId);
@@ -742,7 +753,7 @@ async function loadTextUnchecked(url: string, isLoaded: boolean) {
         }
         text = cached ?? await bgFetch(request);
     }
-    if (!__FIREFOX_MV2__ && parsedURL.origin === origin) {
+    if (!__FIREFOX_MV2__ && !__THUNDERBIRD__ && parsedURL.origin === origin) {
         writeCSSFetchCache(url, text);
     }
     return text;
@@ -751,11 +762,12 @@ async function loadTextUnchecked(url: string, isLoaded: boolean) {
 const MAX_CSS_IMPORT_DEPTH = 32;
 
 // Browsers ignore imports placed after other rules or inside of them
-const beforeImportRegex = /^(?:\s|<!--|-->|@charset\s+"[^"]*"\s*;|@layer\s[^;{}]*;)*$/i;
+const beforeImportRegex = /^(?:[ \t\n\r\f]|<!--|-->|@charset\s+"[^"]*"\s*;|@layer[ \t\n\r\f](?:\\[^\n\r\f]|[^;{}()[\]"'\\])*;)*$/i;
 
 async function replaceCSSImports(
     cssText: string,
     basePath: string,
+    styleURL: string,
     sheet: CSSStyleSheet | null,
     cache = new Map<string, string>(),
     depth = 0
@@ -765,37 +777,37 @@ async function replaceCSSImports(
     }
 
     cssText = removeCSSComments(cssText);
-    cssText = replaceCSSRelativeURLsWithAbsolute(cssText, basePath);
+    cssText = replaceCSSRelativeURLsWithAbsolute(cssText, basePath, styleURL);
 
     const importMatches = getCSSImports(cssText);
     let prev: {text: string; offset: number} | null = null;
-    let shouldIgnoreImports = false;
     let diff = 0;
     for (const match of importMatches) {
         let importedCSS: string;
         const prevImportEnd = prev ? (prev.offset + prev.text.length) : 0;
-        shouldIgnoreImports ||= !beforeImportRegex.test(cssText.substring(prevImportEnd + diff, match.offset + diff));
-        if (shouldIgnoreImports || match.text.endsWith('}')) {
-            shouldIgnoreImports = true;
-            importedCSS = '';
+        const textBefore = cssText.substring(prevImportEnd + diff, match.offset + diff);
+        if (!beforeImportRegex.test(textBefore) || match.text.endsWith('}')) {
+            break;
         } else {
             const importURL = getCSSImportURL(match.text);
             const absoluteURL = getAbsoluteURL(basePath, importURL);
-            if (!importURL || !isCSSImportSupported(match.text)) {
+            if (!importURL || !isCSSImportSupported(match.text) || !canOpenFromStyle(absoluteURL, styleURL)) {
                 importedCSS = '';
             } else if (cache.has(absoluteURL)) {
                 importedCSS = cache.get(absoluteURL)!;
             } else {
                 try {
                     importedCSS = await loadImportText(absoluteURL, sheet);
-                    cache.set(absoluteURL, importedCSS);
+                    cache.set(absoluteURL, '');
                     importedCSS = await replaceCSSImports(
                         importedCSS,
                         getCSSBaseBath(absoluteURL),
+                        absoluteURL,
                         sheet,
                         cache,
                         depth + 1
                     );
+                    cache.set(absoluteURL, importedCSS);
                 } catch (err) {
                     logWarn(err);
                     importedCSS = '';

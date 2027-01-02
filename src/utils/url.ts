@@ -35,14 +35,13 @@ export function getAbsoluteURL($base: string, $relative: string): string {
     if ($relative.match(/^data\\?\:/)) {
         return $relative;
     }
-    // Check if relative starts with `//hostname...`.
-    // We have to add a protocol to make it absolute.
-    if (/^\/\//.test($relative)) {
-        return fixBaseURL(`${location.protocol}${$relative}`);
-    }
     const b = parseURL($base);
     const a = parseURL($relative, b.href);
     return a.href;
+}
+
+export function canOpenFromStyle(url: string, styleURL: string): boolean {
+    return !url.startsWith('file:') || styleURL.startsWith('file:');
 }
 
 // Check if any relative URL is on the window.location;
@@ -75,9 +74,22 @@ export function getURLHostOrProtocol($url: string): string {
     if (url.host) {
         return url.host;
     } else if (url.protocol === 'file:') {
-        return url.pathname;
+        const isFolder = url.pathname.length > 1 && url.pathname.endsWith('/');
+        return isFolder ? `file://${url.pathname}` : url.pathname;
     }
     return url.protocol;
+}
+
+export function getToggledHost(url: string, {enabledFor, disabledFor}: UserSettings): string {
+    const host = getURLHostOrProtocol(url);
+    if (host.startsWith('file://')) {
+        // Folders used to be saved without the protocol
+        const path = host.substring('file://'.length);
+        if (enabledFor.includes(path) || disabledFor.includes(path)) {
+            return path;
+        }
+    }
+    return host;
 }
 
 export function compareURLPatterns(a: string, b: string): number {
@@ -106,7 +118,7 @@ export function isURLInList(url: string, list: string[]): boolean {
 export function isURLMatched(url: string, urlTemplate: string): boolean {
     if (isRegExp(urlTemplate)) {
         const regexp = createRegExp(urlTemplate);
-        return regexp ? regexp.test(url) : false;
+        return regexp ? testRegExp(regexp, url) : false;
     }
     return matchURLPattern(url, urlTemplate);
 }
@@ -277,8 +289,17 @@ function matchPreparedURLPattern(u: PreparedURL | null, p: PreparedPattern | nul
     return true;
 }
 
-function isRegExp(pattern: string) {
-    return pattern.startsWith('/') && pattern.endsWith('/') && pattern.length > 2;
+// Local folders used to be saved without a protocol, but should not be treated as regular expressions
+const localFolderRegex = /^\/([a-z]:|Users|Volumes|home|media|mnt|run\/media|private|tmp)\/[^\\]+\/$/i;
+
+export function isRegExp(pattern: string): boolean {
+    return pattern.startsWith('/') && pattern.endsWith('/') && pattern.length > 2 && !localFolderRegex.test(pattern);
+}
+
+export const MAX_REGEXP_URL_LENGTH = 1024;
+
+function testRegExp(regexp: RegExp, url: string) {
+    return regexp.test(url.substring(0, MAX_REGEXP_URL_LENGTH));
 }
 
 const REGEXP_CACHE_SIZE = 1024;
@@ -502,7 +523,7 @@ export function getURLMatchesFromIndexedList<T>(url: string, trie: URLTrie<T>, b
     };
 
     for (const r of trie.regexps) {
-        if (r.regexp.test(url)) {
+        if (testRegExp(r.regexp, url)) {
             push(r.data);
             if (breakOnFirstMatch) {
                 return matches;
@@ -560,7 +581,7 @@ export function getURLMatchesFromIndexedList<T>(url: string, trie: URLTrie<T>, b
         }
 
         const keyNode = nodes.get(value);
-        if (keyNode) {
+        if (keyNode && keyNode !== wildcardNode) {
             matchHost(keyNode, index + 1);
         }
     };
@@ -589,7 +610,7 @@ export function getURLMatchesFromIndexedList<T>(url: string, trie: URLTrie<T>, b
         }
 
         const keyNode = nodes.get(value);
-        if (keyNode) {
+        if (keyNode && keyNode !== wildcardNode) {
             matchPath(keyNode, index + 1);
         }
     };
